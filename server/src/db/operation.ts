@@ -76,6 +76,11 @@ export async function getNode(workspaceId: string, path: string): Promise<NodeIn
   return node ? toNodeInfo(node) : null;
 }
 
+export async function getNodes(ids: string[]): Promise<NodeInfo[]> {
+  const nodes = await FSNode.find({ _id: { $in: ids } }).select("path type").lean();
+  return nodes.map(toNodeInfo);
+}
+
 export async function getAllNodes(workspaceId: string): Promise<NodeInfo[]> {
   const nodes = await FSNode.find({ workspaceId }).select("path type").lean();
   return nodes.map(toNodeInfo);
@@ -159,7 +164,7 @@ export async function renameNodes(workspaceId: string, oldPath: string, newPath:
 // -- USERS AND WORKSPACES --
 
 export async function findOrCreateUser(machineId: string, username: string) {
-  return User.findOneAndUpdate({ machineId }, { machineId, username }, { upsert: true, new: true });
+  return User.findOneAndUpdate({ machineId }, { machineId, username }, { upsert: true, returnDocument: "after" });
 }
 
 export async function getWorkspaceBySessionKey(sessionKey: string) {

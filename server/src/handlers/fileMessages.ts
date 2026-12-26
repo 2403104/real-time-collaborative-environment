@@ -4,12 +4,22 @@ import { normalizeEol } from "../ot/textOperation";
 import {
   adjustCursors, applyEdit, closeFile, getFileOf, getLastEditId, getSessionFiles, getText, getViewers, markEditing, openFile,
 } from "../session/openFiles";
-import { broadcast, ConnectedUser, getSessionUsers, send, sendError } from "../session/sessionManager";
+import { broadcast, broadcastSync, ConnectedUser, getSessionUsers, nextVersion, send, sendError } from "../session/sessionManager";
 import { isSharedPath, MAX_FILE_LENGTH } from "../utils/paths";
 
-/** Answers with FILE_SYNC, the content all further edits refer to. */
+/**
+ * Answers with FILE_SYNC, the content all further edits refer to. Clients leave out `content` if
+ * the server should know the file already; if it does not, the answer is FILE_MISSING.
+ */
 export async function handleFileOpen(user: ConnectedUser, message: any): Promise<void> {
-  const { path, openId, content } = message;
+  const { path, openId, content, afterTree } = message;
+  user.waitingOpens = user.waitingOpens.filter((waiting) => waiting.path !== path); // replaced by this one
+  if(Number.isSafeInteger(afterTree) && afterTree > user.treeDone) {
+    // Sent after renaming or deleting something, but /live was faster than /sync. Continues in
+    // continueWaitingOpens(); edits in other files do not have to wait.
+    if(user.waitingOpens.length < 1000) user.waitingOpens.push(message);
+    return;
+  }
   if(!isSharedPath(path) || typeof openId !== "string") {
     sendError(user.ws, "INVALID_PATH", `This file cannot be shared: ${path}`);
     return;
@@ -18,10 +28,17 @@ export async function handleFileOpen(user: ConnectedUser, message: any): Promise
   if(!node && typeof content === "string" && content.length <= MAX_FILE_LENGTH) {
     // Not known yet, for example created outside of VS Code.
     await withTreeLock(user.workspaceId, async () => {
-      const created = await createNodes(user.workspaceId, [{ path, content: normalizeEol(content) }], []);
-      if(created.files.length > 0) broadcast(getSessionUsers(user.sessionKey), { type: "CREATED", ...created }, user);
+      const version = nextVersion();
+      const { files, folders } = await createNodes(user.workspaceId, [{ path, content: normalizeEol(content) }], []);
+      if(files.length === 0) return;
+      const message = { type: "CREATED" as const, files: files.map((file) => ({ ...file, version })), folders };
+      broadcastSync(getSessionUsers(user.sessionKey), message, user);
     });
     node = await getNode(user.workspaceId, path);
+  }
+  if(!node && content === undefined) {
+    send(user.ws, { type: "FILE_MISSING", openId });
+    return;
   }
   if(node?.type !== "file") {
     sendError(user.ws, "NOT_A_FILE", `Cannot open ${path}`);
@@ -34,13 +51,22 @@ export async function handleFileOpen(user: ConnectedUser, message: any): Promise
     openId,
     fileId: file.fileId,
     content: getText(file),
+    version: nextVersion(),
     rev: file.rev,
     lastEditId: getLastEditId(file, user),
   });
   broadcast(getViewers(file), { type: "CURSOR_REQUEST", fileId: file.fileId }, user);
 }
 
+/** Called when a CREATE, DELETE or RENAME of the user is done. */
+export function continueWaitingOpens(user: ConnectedUser): void {
+  const waiting = user.waitingOpens;
+  user.waitingOpens = [];
+  for(const message of waiting) user.enqueueLive(() => handleFileOpen(user, message));
+}
+
 export async function handleFileClose(user: ConnectedUser, message: any): Promise<void> {
+  user.waitingOpens = user.waitingOpens.filter((waiting) => waiting.path !== message.path);
   const file = getFileOf(user, message.fileId)
     // Closed before FILE_SYNC arrived: the client does not know the fileId yet.
     ?? getFileOf(user, getSessionFiles(user.sessionKey).find((open) => open.path === message.path)?.fileId);

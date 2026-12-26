@@ -2,11 +2,12 @@ import * as fs from "fs";
 import * as vscode from "vscode";
 import { PendingUpdate, SyncedText } from "../ot/syncedText";
 import { TextEdit, TextOperation, apply, diff, fromEdits, isNoop, normalizeEol, toEdits, transformOffset } from "../ot/textOperation";
-import { isReady, send } from "../socket/connection";
+import { isReady, sendLive as send } from "../socket/connection";
 import { CursorRange, removeAllCursors, renderCursors } from "../ui/cursors";
 import { MAX_FILE_LENGTH, isInside } from "../utils/sharedPaths";
 import { readTextFile, toAbsolutePath, toSharedPath, withoutGitIgnored } from "../utils/workspace";
 import * as mirror from "./mirror";
+import { getLastMove } from "./outbox";
 
 /*
  * Keeps open documents in sync with the server.
@@ -20,7 +21,8 @@ import * as mirror from "./mirror";
  */
 
 type FileMessage =
-  | { type: "FILE_SYNC"; openId: string; fileId: string; content: string; rev: number; lastEditId: string | null }
+  | { type: "FILE_SYNC"; openId: string; fileId: string; content: string; version: number; rev: number; lastEditId: string | null }
+  | { type: "FILE_MISSING"; openId: string }
   | { type: "FILE_EDIT"; fileId: string; rev: number; op: TextOperation; userId: string }
   | { type: "FILE_ACK"; fileId: string; id: string; rev: number }
   | { type: "FILE_REOPEN"; fileId: string }
@@ -60,6 +62,7 @@ const RETRY_DELAY = 20;       // ms
 const CURSOR_DELAY = 50;      // ms
 const REATTACH_DELAY = 400;   // ms
 const MOVE_TIMEOUT = 10_000;  // ms
+const MISSING_DELAY = 2000;   // ms
 
 const files = new Map<string, TrackedFile>(); // by path
 let isSyncing = false;
@@ -98,12 +101,14 @@ export function registerEditHandlers(context: vscode.ExtensionContext): void {
 
 // -- SESSION --
 
-/** Called once the folder is in sync after creating, joining or rejoining a session. */
+/** Called after creating, joining or rejoining a session, and when only /sync was reconnected. */
 export function startEditSync(): void {
   if(!isReady()) return;
-  isSyncing = true;
-  // After a reconnect: files we already know, including edits made while offline.
-  for(const file of files.values()) requestSync(file);
+  if(!isSyncing) {
+    isSyncing = true;
+    // After a reconnect: files we already know, including edits made while offline.
+    for(const file of files.values()) requestSync(file);
+  }
   vscode.workspace.textDocuments.forEach(trackDocument);
   updateContext();
 }
@@ -196,11 +201,28 @@ function attachDocument(file: TrackedFile, document: vscode.TextDocument): void 
 }
 
 /** Asks the server for the current content; it answers with FILE_SYNC. */
-function requestSync(file: TrackedFile): void {
+function requestSync(file: TrackedFile, withContent = !mirror.wasShared(file.path)): void {
   file.sync.synced = false;
   file.tasks.length = 0;
   file.openId = nextId();
-  send({ type: "FILE_OPEN", path: file.path, openId: file.openId, content: file.sync.text });
+  send({
+    type: "FILE_OPEN",
+    path: file.path,
+    openId: file.openId,
+    content: withContent ? file.sync.text : undefined, // the server knows shared files already
+    afterTree: getLastMove(),
+  });
+}
+
+/**
+ * The server does not know a file that was shared. Most likely somebody has just deleted or
+ * renamed it, and /sync tells us in a moment. Otherwise the file is shared again.
+ */
+function handleMissing(file: TrackedFile): void {
+  const { openId } = file;
+  setTimeout(() => {
+    if(files.get(file.path) === file && file.openId === openId && isSyncing) requestSync(file, true);
+  }, MISSING_DELAY);
 }
 
 function findFile(document: vscode.TextDocument): TrackedFile | undefined {
@@ -338,7 +360,10 @@ function finishMove(from: string, currentPath: string): void {
 
 /** The path was deleted: nothing in it is synced anymore. */
 export function forgetFiles(path: string): void {
-  for(const file of filesIn(path)) files.delete(file.path);
+  for(const file of filesIn(path)) {
+    files.delete(file.path);
+    if(isSyncing) send({ type: "FILE_CLOSE", fileId: file.fileId, path: file.path });
+  }
   updateContext();
 }
 
@@ -347,7 +372,8 @@ export function forgetFiles(path: string): void {
 export function handleFileMessage(message: FileMessage): void {
   if(!isSyncing) return;
   for(const file of files.values()) {
-    if(message.type === "FILE_SYNC" ? file.openId === message.openId : file.fileId === message.fileId) {
+    if("openId" in message ? file.openId === message.openId : file.fileId === message.fileId) {
+      if(message.type === "FILE_SYNC") mirror.noteVersion(file.path, message.version);
       file.tasks.push(message);
       processTasks(file);
       return;
@@ -380,6 +406,9 @@ async function processTask(file: TrackedFile, task: Task): Promise<void> {
       return;
     case "FILE_REOPEN":
       requestSync(file);
+      return;
+    case "FILE_MISSING":
+      handleMissing(file);
       return;
     case "FILE_SYNC":
       if(task.openId !== file.openId) return;

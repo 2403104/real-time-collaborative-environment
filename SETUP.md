@@ -38,7 +38,9 @@ You should see:
 
 ```
 [MongoDB] Connected.
-[Server] Listening on ws://localhost:8080
+[Server] Listening on port 8080
+[Server] Live WS endpoint: ws://localhost:8080/live
+[Server] Sync WS endpoint: ws://localhost:8080/sync
 ```
 
 If MongoDB cannot connect, check in Atlas under **Network Access** that your IP address is allowed.
@@ -49,7 +51,7 @@ If MongoDB cannot connect, check in Atlas under **Network Access** that your IP 
 cd extension
 npm install
 npm run package
-code --install-extension sync-extension-0.1.0.vsix --force
+code --install-extension sync-extension-0.2.0.vsix --force
 ```
 
 Then run **Developer: Reload Window** (`Ctrl+Shift+P`) in every open VS Code window.

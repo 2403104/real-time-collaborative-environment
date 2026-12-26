@@ -2,10 +2,12 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { isReady, send } from "../socket/connection";
+import { session } from "../session";
+import { isReady, sendSync } from "../socket/connection";
 import { hashText, listShared, readTextFile, toAbsolutePath, toSharedPath, withoutGitIgnored } from "../utils/workspace";
 import { beginMove, endMove, forgetFiles } from "./editHandler";
 import * as mirror from "./mirror";
+import { redirect, sendChange } from "./outbox";
 
 interface FileData {
   path: string;
@@ -13,6 +15,7 @@ interface FileData {
 }
 
 const CHUNK_LENGTH = 1024 * 1024; // characters per message
+const MAX_CHUNKS_ON_THE_WAY = 4;  // wait for the server instead of filling the memory
 const MANY_FILES = 2000;          // ask before sharing more than this
 
 // Changes made by this extension trigger the same events as changes made by the user.
@@ -43,8 +46,8 @@ export function registerTreeHandlers(context: vscode.ExtensionContext): void {
         const newPath = toSharedPath(newUri);
         if(oldPath && newPath) {
           mirror.renameShared(oldPath, newPath);
-          if(!ownRenames.delete(`${oldUri.fsPath}\n${newUri.fsPath}`) && isReady()) {
-            send({ type: "RENAME", oldPath, newPath });
+          if(!ownRenames.delete(`${oldUri.fsPath}\n${newUri.fsPath}`) && session.key) {
+            sendChange({ type: "RENAME", oldPath, newPath });
           }
           endMove(oldPath, newPath);
         } else if(oldPath) { // renamed to something that is not shared
@@ -64,15 +67,15 @@ export function registerTreeHandlers(context: vscode.ExtensionContext): void {
 }
 
 function sendDelete(sharedPath: string): void {
-  if(!isReady()) return;
+  if(!session.key) return;
   forgetFiles(sharedPath);
   mirror.forgetShared(sharedPath);
-  send({ type: "DELETE", path: sharedPath });
+  sendChange({ type: "DELETE", path: sharedPath });
 }
 
 async function shareCreated(uri: vscode.Uri): Promise<void> {
   const sharedPath = toSharedPath(uri);
-  if(!sharedPath || !isReady()) return;
+  if(!sharedPath || !session.key) return;
   const stat = fs.statSync(uri.fsPath, { throwIfNoEntry: false });
   if(stat?.isDirectory()) {
     const { files, folders } = await listShared(sharedPath);
@@ -91,27 +94,40 @@ async function sendFiles(
   let files: FileData[] = [];
   let length = 0;
   let skipped = 0;
+  let hasEnded = false; // the session
+  const onTheWay = new Set<Promise<void>>();
   const flush = async () => {
-    if(files.length > 0 || folders.length > 0) send({ type: "CREATE", files, folders });
-    onProgress(files.length);
+    if(files.length === 0 && folders.length === 0) return;
+    const chunk = files;
+    const sessionKey = session.key;
+    const sent: Promise<void> = sendChange({ type: "CREATE", files, folders }).then((ok) => {
+      onTheWay.delete(sent);
+      onProgress(chunk.length);
+      if(session.key !== sessionKey) hasEnded = true;
+      // Only now: a file that is recorded as shared but unknown to the server counts as deleted.
+      else if(ok) for(const file of chunk) if(!mirror.wasShared(file.path)) mirror.markShared(file.path, file.content);
+    });
+    onTheWay.add(sent);
     files = [];
     folders = [];
     length = 0;
     await new Promise((resolve) => setImmediate(resolve)); // keep the extension responsive
+    if(onTheWay.size >= MAX_CHUNKS_ON_THE_WAY) await Promise.race(onTheWay);
   };
   for(const sharedPath of paths) {
+    if(hasEnded) return skipped;
     const absolutePath = toAbsolutePath(sharedPath);
     const content = absolutePath ? readTextFile(absolutePath) : null;
     if(content === null) {
       skipped++;
       continue;
     }
-    mirror.markShared(sharedPath, content);
     files.push({ path: sharedPath, content });
     length += content.length;
     if(length >= CHUNK_LENGTH || files.length >= 500) await flush();
   }
   await flush();
+  await Promise.all(onTheWay);
   return skipped;
 }
 
@@ -144,11 +160,8 @@ export async function shareFolder(): Promise<void> {
   );
 }
 
-let isFirstSync = false;
-
 /** Asks the server for everything that is missing or different here. */
-export async function requestFolderSync(isFirst: boolean): Promise<void> {
-  isFirstSync = isFirst;
+export async function requestFolderSync(): Promise<void> {
   const files: Record<string, string> = {};
   const all = (await listShared()).files;
   const allowed = new Set(await withoutGitIgnored(all));
@@ -159,13 +172,13 @@ export async function requestFolderSync(isFirst: boolean): Promise<void> {
     if(content !== null) files[sharedPath] = hashText(content);
   }
   localFiles = files;
-  send({ type: "SYNC_REQUEST", files });
+  sendSync({ type: "SYNC_REQUEST", files });
 }
 
 let localFiles: Record<string, string> = {};
 
 /** `extraFiles` exist here but not in the session. */
-export async function handleSyncStart(extraFiles: string[]): Promise<void> {
+export async function handleSyncStart(extraFiles: string[], isFirstSync: boolean): Promise<void> {
   const createdHere: string[] = [];
   for(const sharedPath of extraFiles) {
     const absolutePath = toAbsolutePath(sharedPath);
@@ -175,11 +188,12 @@ export async function handleSyncStart(extraFiles: string[]): Promise<void> {
       removeEmptyFolders(path.dirname(sharedPath));
     } else if(mirror.wasShared(sharedPath)) { // deleted by somebody else while we were away
       await handleDeleted(sharedPath);
+      removeEmptyFolders(path.dirname(sharedPath)); // those still in the session are sent again
     } else {
       createdHere.push(sharedPath);
     }
   }
-  if(createdHere.length > 0) await sendFiles(createdHere, []);
+  if(createdHere.length > 0) void sendFiles(createdHere, []); // the answer is handled later
 }
 
 function removeEmptyFolders(sharedPath: string): void {
@@ -193,10 +207,10 @@ function removeEmptyFolders(sharedPath: string): void {
   }
 }
 
-/** What the server did not send again is the same on both sides. */
-export function handleSyncDone(received: Set<string>): void {
+/** What the server did not send, over /sync or /live, is the same on both sides. */
+export function handleSyncDone(): void {
   for(const sharedPath of Object.keys(localFiles)) {
-    const absolutePath = received.has(sharedPath) ? null : toAbsolutePath(sharedPath);
+    const absolutePath = mirror.hasVersion(sharedPath) ? null : toAbsolutePath(sharedPath);
     const content = absolutePath ? readTextFile(absolutePath) : null;
     if(content !== null && hashText(content) === localFiles[sharedPath]) mirror.markShared(sharedPath, content);
   }
@@ -220,7 +234,7 @@ let changedHere: string[] = [];
 
 // -- CHANGES BY OTHERS --
 
-export function handleCreated(files: FileData[], folders: string[]): void {
+export function handleCreated(files: (FileData & { version: number })[], folders: string[]): void {
   const attempt = (sharedPath: string, action: () => void) => {
     try {
       action();
@@ -228,10 +242,15 @@ export function handleCreated(files: FileData[], folders: string[]): void {
       vscode.window.showErrorMessage(`Sync: Could not write ${sharedPath}: ${err.message}`);
     }
   };
-  for(const folder of folders) attempt(folder, () => mirror.createFolder(folder));
-  for(const { path: sharedPath, content } of files) {
+  for(const folder of folders) {
+    const target = redirect(folder);
+    if(target) attempt(target, () => mirror.createFolder(target));
+  }
+  for(const { path: originalPath, content, version } of files) {
+    const sharedPath = redirect(originalPath);
+    if(!sharedPath) continue;
     attempt(sharedPath, () => {
-      if(!mirror.writeFile(sharedPath, content)) changedHere.push(sharedPath);
+      if(!mirror.writeFile(sharedPath, content, version)) changedHere.push(sharedPath);
     });
   }
 }

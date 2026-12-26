@@ -15,23 +15,35 @@ export interface PresenceFile {
   editors: string[]; // user ids of those who typed in the last seconds
 }
 
-export type OutgoingMessage =
-  // Session
+/** Increase this whenever server and extension have to be updated together. */
+export const PROTOCOL_VERSION = "2";
+
+/** Contents carry a version, see nextVersion(). */
+export type VersionedFile = FileData & { version: number };
+
+/** What the server sends on /live. */
+export type LiveMessage =
   | { type: "SESSION_READY"; isNew: boolean; sessionKey: string; userId: string; username: string }
   | { type: "PRESENCE"; users: PresenceUser[]; files: PresenceFile[] }
   | { type: "ERROR"; code: string; message: string }
-  // Files on disk
-  | { type: "SYNC_START"; total: number; extraFiles: string[] }
-  | { type: "SYNC_FILES"; files: FileData[]; folders: string[] }
-  | { type: "SYNC_DONE" }
-  | { type: "CREATED"; files: FileData[]; folders: string[] }
-  | { type: "DELETED"; path: string; by: string }
-  | { type: "RENAMED"; oldPath: string; newPath: string }
-  | { type: "FILE_CONTENT"; path: string; content: string }
   // Open files. After FILE_SYNC they are addressed by fileId, which survives renaming.
-  | { type: "FILE_SYNC"; openId: string; fileId: string; content: string; rev: number; lastEditId: string | null }
+  | { type: "FILE_SYNC"; openId: string; fileId: string; content: string; version: number; rev: number; lastEditId: string | null }
+  | { type: "FILE_MISSING"; openId: string }
   | { type: "FILE_EDIT"; fileId: string; rev: number; op: TextOperation; userId: string }
   | { type: "FILE_ACK"; fileId: string; id: string; rev: number }
   | { type: "FILE_REOPEN"; fileId: string }
   | { type: "CURSOR"; fileId: string; userId: string; ranges: CursorRange[] }
   | { type: "CURSOR_REQUEST"; fileId: string };
+
+/** What the server sends on /sync: everything about files on disk. */
+export type SyncMessage =
+  | { type: "SYNC_READY" }
+  | { type: "SYNC_START"; total: number; extraFiles: string[] }
+  | { type: "SYNC_FILES"; files: VersionedFile[]; folders: string[] }
+  | { type: "SYNC_DONE" }
+  | { type: "TREE_ACK"; seq: number; ok: boolean }
+  | { type: "CREATED"; files: VersionedFile[]; folders: string[] }
+  | { type: "DELETED"; path: string; by: string }
+  | { type: "RENAMED"; oldPath: string; newPath: string }
+  | { type: "FILE_CONTENT"; path: string; content: string; version: number }
+  | { type: "ERROR"; code: string; message: string };

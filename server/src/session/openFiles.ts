@@ -4,7 +4,7 @@ import { TextOperation, baseLength, isValidOperation, normalizeEol, toEdits, tra
 import { CursorRange } from "../protocol";
 import { isInside } from "../utils/paths";
 import { updatePresence } from "./presence";
-import { broadcast, ConnectedUser, getSessionUsers, getUser } from "./sessionManager";
+import { broadcast, broadcastSync, ConnectedUser, getSessionUsers, getUser, nextVersion } from "./sessionManager";
 
 const SAVE_DELAY = 3000;        // ms after the last edit
 const EDITING_TIMEOUT = 3000;   // ms after the last edit
@@ -233,10 +233,11 @@ function save(file: OpenFile): Promise<void> {
       if(!file.saveTimer) scheduleSave(file);
       return;
     }
-    if(files.get(file.fileId) !== file) return; // deleted meanwhile
+    // Deleted, or edited again: then the next save sends the content.
+    if(files.get(file.fileId) !== file || file.isDirty) return;
     // Everybody else gets the new content on disk.
     const others = getSessionUsers(file.sessionKey).filter((user) => !file.viewers.has(user.clientId));
-    broadcast(others, { type: "FILE_CONTENT", path: file.path, content });
+    broadcastSync(others, { type: "FILE_CONTENT", path: file.path, content, version: nextVersion() });
   });
   return file.saving;
 }

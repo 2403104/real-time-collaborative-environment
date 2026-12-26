@@ -49,6 +49,8 @@ server/      WebSocket server (TypeScript), stores sessions in MongoDB
   test/        tests
 ```
 
+- Every window has two connections to the server. `/live` carries edits, cursors and who is online: small messages without any waiting. `/sync` carries everything about files on disk: joining, uploading, saved contents, creating, renaming and deleting. It is compressed, sends in parts and waits for slow receivers, so a large transfer does not hold up typing.
+- The two can overtake each other. File contents therefore have a version and older ones are ignored, changes to the file tree are numbered and repeated until the server confirms them, and opening a file waits for a rename that is still on its way.
 - Every edit is an operation such as `[5, "abc", -2, 10]`: keep 5 characters, insert `abc`, delete 2, keep 10. The server puts all edits of a file in one order and numbers them. An edit based on an older revision is adjusted to those made since (operational transformation), by the server and in the same way by the extension.
 - Positions count UTF-16 units, like VS Code, and every line break as one character.
 - A client sends one edit at a time and collects further ones until it is confirmed.

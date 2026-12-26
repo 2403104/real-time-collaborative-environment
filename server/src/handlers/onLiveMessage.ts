@@ -1,20 +1,9 @@
-import { withTreeLock } from "../db/operation";
 import { ConnectedUser, sendError } from "../session/sessionManager";
 import { handleCursor, handleFileClose, handleFileEdit, handleFileOpen } from "./fileMessages";
-import { handleCreate, handleDelete, handleRename, handleSyncRequest } from "./treeMessages";
 
 type Handler = (user: ConnectedUser, message: any) => Promise<void> | void;
 
-/** Two users changing the tree at the same time must not get in each other's way. */
-function exclusive(handler: Handler): Handler {
-  return (user, message) => withTreeLock(user.workspaceId, async () => handler(user, message));
-}
-
 const handlers = new Map<unknown, Handler>(Object.entries({
-  SYNC_REQUEST: exclusive(handleSyncRequest),
-  CREATE: exclusive(handleCreate),
-  DELETE: exclusive(handleDelete),
-  RENAME: exclusive(handleRename),
   FILE_OPEN: handleFileOpen,
   FILE_CLOSE: handleFileClose,
   FILE_EDIT: handleFileEdit,

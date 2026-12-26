@@ -14,6 +14,14 @@ const BACKUP_FOLDER = ".sync-backup";
 // A file with a different hash was changed here, outside of the editor or while offline.
 let shared = new Map<string, string>();
 
+// Version of the newest content seen of a file, over /live or /sync. /live is often faster, so
+// contents from /sync can be outdated when they arrive.
+let versions = new Map<string, number>();
+
+// False while a folder is being filled for the first time. If that is interrupted, joining again
+// has to start over instead of treating the user's own files as part of the session.
+let isComplete = false;
+
 let storage: vscode.Memento | null = null;
 let storeTimer: NodeJS.Timeout | null = null;
 let backedUp: string[] = [];
@@ -27,14 +35,30 @@ export function isKnownSession(sessionKey: string): boolean {
   return storage?.get<{ sessionKey: string }>(STORAGE_KEY)?.sessionKey === sessionKey;
 }
 
-export function loadShared(sessionKey: string): void {
+export function loadShared(sessionKey: string, complete: boolean): void {
   const stored = storage?.get<{ sessionKey: string; files: Record<string, string> }>(STORAGE_KEY);
   shared = new Map(stored?.sessionKey === sessionKey ? Object.entries(stored.files) : []);
+  versions = new Map();
+  isComplete = complete;
   store();
 }
 
+export function setComplete(): void {
+  isComplete = true;
+  store();
+}
+
+/** Whether the server has told us the content of a file in this session. */
+export function hasVersion(sharedPath: string): boolean {
+  return versions.has(sharedPath);
+}
+
+export function noteVersion(sharedPath: string, version: number): void {
+  versions.set(sharedPath, Math.max(version, versions.get(sharedPath) ?? 0));
+}
+
 function store(): void {
-  if(storeTimer || !session.key) return;
+  if(storeTimer || !session.key || !isComplete) return;
   storeTimer = setTimeout(storeNow, 1000);
 }
 
@@ -70,6 +94,11 @@ export function renameShared(oldPath: string, newPath: string): void {
     shared.delete(key);
     shared.set(newPath + key.slice(oldPath.length), hash);
   }
+  for(const [key, version] of [...versions]) {
+    if(!isInside(key, oldPath)) continue;
+    versions.delete(key);
+    noteVersion(newPath + key.slice(oldPath.length), version);
+  }
   store();
 }
 
@@ -77,7 +106,9 @@ export function renameShared(oldPath: string, newPath: string): void {
  * Writes content from the server to disk, unless the file is open: then the editor takes care
  * of it. Returns false if nothing was written because only the file here has changed.
  */
-export function writeFile(sharedPath: string, content: string): boolean {
+export function writeFile(sharedPath: string, content: string, version: number): boolean {
+  if(version < (versions.get(sharedPath) ?? 0)) return true; // we have something newer
+  noteVersion(sharedPath, version);
   const absolutePath = toAbsolutePath(sharedPath);
   if(!absolutePath || isOpen(absolutePath)) return true;
   if(fs.existsSync(absolutePath)) {

@@ -49,7 +49,7 @@ class Client {
       send: (data: string) => { if(this.user?.ws === ws) this.fromServer.push(JSON.parse(data)); },
       terminate: () => {},
     };
-    this.user = addUser({ ws, clientId: this.name, username: this.name, sessionKey: this.session, workspaceId: this.session });
+    this.user = addUser({ ws, clientId: this.name, username: this.name, sessionKey: this.session, workspaceId: this.session, enqueueLive: () => {} });
     this.open();
   }
 
