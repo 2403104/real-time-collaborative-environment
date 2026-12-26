@@ -85,3 +85,7 @@ If the key is changed while somebody is offline, they need the new one to come b
 | A file is not shared | Check `git check-ignore -v <file>` and the list above |
 
 Please report other problems in the [issue tracker](https://github.com/2403104/real-time-collaborative-environment/issues).
+
+## License
+
+[MIT](https://github.com/2403104/real-time-collaborative-environment/blob/main/LICENSE)

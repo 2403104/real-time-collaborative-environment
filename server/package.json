@@ -18,7 +18,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "description": "Server of SyncStream Collab, real-time collaborative editing for VS Code",
   "devDependencies": {
     "@types/express": "^5.0.6",

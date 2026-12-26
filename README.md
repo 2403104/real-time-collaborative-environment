@@ -106,3 +106,7 @@ A large transfer therefore does not hold up typing. The two can overtake each ot
 **Changes on disk.** The extension compares the folder with how it looked before, and the server merges a changed file with what others have typed. [README-CLI.md](README-CLI.md) has the details.
 
 **Saving.** The server saves a file to the database 3 seconds after the last edit, and at least every 5 seconds while people keep typing. It also saves everything when it is stopped.
+
+## License
+
+[MIT](LICENSE)

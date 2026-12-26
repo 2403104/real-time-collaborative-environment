@@ -3,6 +3,7 @@
   "displayName": "SyncStream Collab",
   "description": "Edit a whole project together in VS Code, in real time: live cursors, your own undo, and changes from the terminal are synced too.",
   "publisher": "Xarx",
+  "license": "MIT",
   "version": "1.0.0",
   "icon": "images/icon.png",
   "galleryBanner": {
@@ -80,7 +81,7 @@
     "clean": "node -e \"fs.rmSync('out', { recursive: true, force: true })\"",
     "build": "npm run clean && tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "npm run build && npx @vscode/vsce package --skip-license"
+    "package": "npm run build && npx @vscode/vsce package"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
