@@ -97,7 +97,7 @@ Never set `TRUST_PROXY` higher than the real number, because then clients can pr
 
 Everybody needs the extension and the address of your server.
 
-**With the address built in:** change the default of `sync.serverUrl` in [extension/package.json](extension/package.json) from `ws://localhost:8080` to your address before you package it. Then nobody has to set anything.
+**With the address built in:** change the default of `sync.serverUrl` in [extension/package.json](extension/package.json) to your address before you package it. Then nobody has to set anything.
 
 ```bash
 cd extension
@@ -105,7 +105,7 @@ npm install
 npm run package
 ```
 
-This creates `sync-extension-1.0.0.vsix`. To share it:
+This creates `syncstream-collab-1.0.0.vsix`. To share it:
 
 - **As a file:** attach it to a GitHub release. People install it with **Extensions: Install from VSIX** in the Command Palette (`Ctrl+Shift+P`).
 - **In the Marketplace:** [create a publisher](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#create-a-publisher), enter its ID as `publisher` in `extension/package.json`, and upload the file on the [management page](https://marketplace.visualstudio.com/manage).

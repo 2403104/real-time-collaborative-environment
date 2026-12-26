@@ -1,8 +1,8 @@
 {
-  "name": "sync-extension",
+  "name": "syncstream-collab",
   "displayName": "SyncStream Collab",
   "description": "Edit a whole project together in VS Code, in real time: live cursors, your own undo, and changes from the terminal are synced too.",
-  "publisher": "ankit",
+  "publisher": "Xarx",
   "version": "1.0.0",
   "icon": "images/icon.png",
   "galleryBanner": {
@@ -63,7 +63,7 @@
       "properties": {
         "sync.serverUrl": {
           "type": "string",
-          "default": "ws://localhost:8080",
+          "default": "wss://syncstream-o7do.onrender.com",
           "scope": "machine",
           "markdownDescription": "Address of the sync server. Use `ws://<ip>:8080` for a server in your local network and `wss://...` (encrypted) over the internet."
         },

@@ -52,8 +52,10 @@ If MongoDB cannot connect, check in Atlas under **Network Access** that your IP 
 cd extension
 npm install
 npm run package
-code --install-extension sync-extension-1.0.0.vsix --force
+code --install-extension syncstream-collab-1.0.0.vsix --force
 ```
+
+To use the server on your computer instead of the public one, set `sync.serverUrl` to `ws://localhost:8080` in the VS Code settings.
 
 Then run **Developer: Reload Window** (`Ctrl+Shift+P`) in every open VS Code window.
 

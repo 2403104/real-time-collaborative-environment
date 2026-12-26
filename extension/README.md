@@ -13,7 +13,7 @@ Edit the same project together in VS Code, in real time. One person starts a ses
 
 ## Getting started
 
-The extension needs a SyncStream server. If somebody runs one for you, enter its address in the setting `sync.serverUrl`, for example `wss://sync.example.com`. You can also [run your own](https://github.com/2403104/real-time-collaborative-environment/blob/main/DEPLOYMENT.md).
+The extension connects to a public SyncStream server, so there is nothing to set up. If nobody has used it for a while, the first connection can take about a minute. To use another server, enter its address in the setting `sync.serverUrl`. You can also [run your own](https://github.com/2403104/real-time-collaborative-environment/blob/main/DEPLOYMENT.md).
 
 **Start a session**
 
@@ -59,7 +59,7 @@ If the key is changed while somebody is offline, they need the new one to come b
 
 | Setting | Default | |
 |---|---|---|
-| `sync.serverUrl` | `ws://localhost:8080` | Address of the server. Use `wss://` over the internet |
+| `sync.serverUrl` | `wss://syncstream-o7do.onrender.com` | Address of the server. Use `wss://` over the internet |
 | `sync.username` | your user account | Name the others see |
 
 ## Security
