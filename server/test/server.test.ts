@@ -77,7 +77,7 @@ class TestClient {
 
   static async connect(sessionKey?: string, username = "test", clientId: string = randomUUID()): Promise<TestClient> {
     const client = new TestClient(clientId);
-    const query = new URLSearchParams({ machineId: "test", clientId, username, workspaceName: "test", protocol: "2" });
+    const query = new URLSearchParams({ machineId: "test", clientId, username, workspaceName: "test", protocol: "3" });
     query.set("action", sessionKey === undefined ? "new_session" : "join_session");
     if(sessionKey !== undefined) query.set("sessionKey", sessionKey);
     client.live = new Channel(new WebSocket(`ws://127.0.0.1:${port}/live?${query}`));
@@ -145,9 +145,12 @@ test("files, folders, renaming and deleting", options, async () => {
   assert.equal((await b.sync.next("RENAMED")).newPath, "lib/y");
   assert.deepEqual(Object.keys((await b.folder()).files).sort(), ["lib/y/a.txt", "src/x.txt"]);
 
-  a.change({ type: "RENAME", oldPath: "src/x.txt", newPath: "lib/y/a.txt" }); // exists already
-  assert.deepEqual(await a.sync.next("RENAMED"), { type: "RENAMED", oldPath: "lib/y/a.txt", newPath: "src/x.txt" });
-  assert.equal((await a.sync.next("FILE_CONTENT")).content, "1\n2");
+  // Not possible: the client then compares everything.
+  for(const [oldPath, newPath] of [["src/x.txt", "lib/y/a.txt"], ["src/x", "z"], ["lib", "lib/inside"]]) {
+    const seq = a.change({ type: "RENAME", oldPath, newPath });
+    assert.equal((await a.sync.next((message) => message.seq === seq)).ok, false);
+  }
+  assert.deepEqual(Object.keys((await b.folder()).files).sort(), ["lib/y/a.txt", "src/x.txt"]);
 
   a.change({ type: "DELETE", path: "lib" });
   await b.sync.next("DELETED");
@@ -316,7 +319,7 @@ test("changes can be sent again after /sync broke, and nothing is missed", optio
   await a.changed({ type: "CREATE", files: [{ path: "c.txt", content: "c" }], folders: [] });
   assert.equal((await b.open("b.txt")).content, "a");
   await b.connectSync();
-  assert.deepEqual((await b.folder()).files, { "c.txt": "c" }); // b.txt is open, so it comes over /live
+  assert.deepEqual((await b.folder({ "b.txt": "old" })).files, { "c.txt": "c" }); // b.txt is open, so it comes over /live
   a.close();
   b.close();
 });
@@ -331,7 +334,8 @@ test("contents have increasing versions; users get them only for files they do n
   const { fileId } = await a.open("a.txt");
   a.live.send({ type: "FILE_EDIT", fileId, id: "1", rev: 0, op: [1, "2"] });
   await b.live.next("FILE_EDIT");
-  assert.deepEqual((await b.folder()).files, {});
+  assert.deepEqual((await b.folder({ "a.txt": "old" })).files, {});
+  assert.deepEqual((await b.folder()).files, { "a.txt": "12" }); // is not on disk at all
   b.live.send({ type: "FILE_CLOSE", fileId, path: "a.txt" });
   const saved = await b.sync.next("FILE_CONTENT");
   assert.equal(saved.content, "12");
@@ -345,4 +349,69 @@ test("an unknown file is reported instead of created if no content was sent", op
   assert.equal((await a.open("unknown.txt")).type, "FILE_MISSING");
   assert.deepEqual((await a.folder()).files, {});
   a.close();
+});
+
+test("changes made on disk are merged with what others are typing", options, async () => {
+  const a = await TestClient.connect();
+  const b = await TestClient.connect(a.key);
+  const base = "one\ntwo\nthree\n";
+  await a.changed({ type: "CREATE", files: [{ path: "a.txt", content: base }], folders: [] });
+  const update = async (content: string, from: string) => {
+    a.sync.messages = [];
+    const seq = a.change({ type: "UPDATE", path: "a.txt", baseHash: computeHash(from), content });
+    const { ok, isSame } = await a.sync.next((message) => message.type === "TREE_ACK" && message.seq === seq);
+    return { ok, isSame };
+  };
+
+  // Nobody has it open.
+  assert.deepEqual(await update("one\nTWO\nthree\n", base), { ok: true, isSame: true });
+  assert.equal((await b.sync.next("FILE_CONTENT")).content, "one\nTWO\nthree\n");
+
+  // B types at the same time and has not saved.
+  const { fileId, content } = await b.open("a.txt");
+  b.live.send({ type: "FILE_EDIT", fileId, id: "1", rev: 0, op: ["typed ", content.length] });
+  await b.live.next("FILE_ACK");
+  const seq = a.change({ type: "UPDATE", path: "a.txt", baseHash: computeHash(content), content: content + "four\n" });
+  const merged = await a.sync.next("FILE_CONTENT");
+  assert.equal(merged.content, "typed one\nTWO\nthree\nfour\n");
+  const { ok, isSame } = await a.sync.next((message) => message.seq === seq);
+  assert.deepEqual({ ok, isSame }, { ok: true, isSame: false });
+  const edit = await b.live.next("FILE_EDIT");
+  assert.deepEqual([edit.op, edit.userId], [[content.length + 6, "four\n"], ""]);
+
+  // Sent again because the confirmation was lost: not applied twice.
+  a.sync.send({ type: "UPDATE", path: "a.txt", baseHash: computeHash(content), content: content + "four\n", seq });
+  assert.equal((await a.sync.next((message) => message.seq === seq)).ok, true);
+  assert.equal((await b.open("a.txt")).content, merged.content);
+
+  // Based on the merged content.
+  assert.deepEqual(await update(merged.content + "five\n", merged.content), { ok: true, isSame: true });
+
+  // Based on something nobody knows: refused, and the current content comes back.
+  const unknown = a.change({ type: "UPDATE", path: "a.txt", baseHash: computeHash("?"), content: "?!" });
+  assert.equal((await a.sync.next("FILE_CONTENT")).content, merged.content + "five\n");
+  assert.equal((await a.sync.next((message) => message.seq === unknown)).ok, false);
+
+  // Renamed by somebody else meanwhile: the old name must not come back.
+  await b.changed({ type: "RENAME", oldPath: "a.txt", newPath: "b.txt" });
+  const missing = a.change({ type: "UPDATE", path: "a.txt", baseHash: computeHash(merged.content), content: "x" });
+  const answer = await a.sync.next((message) => message.seq === missing);
+  assert.deepEqual([answer.ok, answer.isMissing], [false, true]);
+  assert.deepEqual(Object.keys((await a.folder()).files), ["b.txt"]);
+  a.close();
+  b.close();
+});
+
+test("closing a file brings the file on disk up to date", options, async () => {
+  const a = await TestClient.connect();
+  const b = await TestClient.connect(a.key);
+  const { fileId } = await a.open("a.txt", "x");
+  await b.sync.next("CREATED");
+  await b.open("a.txt");
+  a.live.send({ type: "FILE_EDIT", fileId, id: "1", rev: 0, op: [1, "y"] });
+  await b.live.next("FILE_EDIT");
+  b.live.send({ type: "FILE_CLOSE", fileId, path: "a.txt", hash: computeHash("x") }); // A still has it open
+  assert.equal((await b.sync.next("FILE_CONTENT")).content, "xy");
+  a.close();
+  b.close();
 });

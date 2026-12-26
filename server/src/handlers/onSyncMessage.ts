@@ -1,13 +1,14 @@
 import { withTreeLock } from "../db/operation";
 import { ConnectedUser, sendSync } from "../session/sessionManager";
 import { continueWaitingOpens } from "./fileMessages";
-import { handleCreate, handleDelete, handleRename, handleSyncRequest } from "./treeMessages";
+import { ChangeResult, handleCreate, handleDelete, handleRename, handleSyncRequest, handleUpdate } from "./treeMessages";
 
-type Handler = (user: ConnectedUser, message: any) => Promise<void>;
+type Handler = (user: ConnectedUser, message: any) => Promise<ChangeResult | void>;
 
 /** Changes to the tree. The client numbers them and sends them again until they are confirmed. */
 const treeHandlers = new Map<unknown, Handler>(Object.entries({
   CREATE: handleCreate,
+  UPDATE: handleUpdate,
   DELETE: handleDelete,
   RENAME: handleRename,
 }));
@@ -27,19 +28,19 @@ export async function onSyncMessage(user: ConnectedUser, data: Buffer): Promise<
     });
     return;
   }
-  let ok = true;
+  let result: ChangeResult = { ok: true };
   try {
     // Two users changing the tree at the same time must not get in each other's way.
-    if(handler) await withTreeLock(user.workspaceId, () => handler(user, message));
+    if(handler) result = await withTreeLock(user.workspaceId, () => handler(user, message)) ?? result;
     else await handleSyncRequest(user, message);
   } catch (err: any) {
-    ok = false;
+    result = { ok: false };
     console.error(`[Server] Could not process ${message.type} from ${user.username}:`, err);
     sendSync(user, { type: "ERROR", code: "SERVER_ERROR", message: `The server could not process ${message.type}` });
   }
   if(handler && Number.isSafeInteger(message.seq)) {
     user.treeDone = message.seq;
-    sendSync(user, { type: "TREE_ACK", seq: message.seq, ok });
+    sendSync(user, { type: "TREE_ACK", seq: message.seq, ...result });
     continueWaitingOpens(user);
   }
 }

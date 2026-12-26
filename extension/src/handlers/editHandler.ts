@@ -1,11 +1,13 @@
 import * as fs from "fs";
 import * as vscode from "vscode";
 import { PendingUpdate, SyncedText } from "../ot/syncedText";
-import { TextEdit, TextOperation, apply, diff, fromEdits, isNoop, normalizeEol, toEdits, transformOffset } from "../ot/textOperation";
+import { TextEdit, TextOperation, apply, diff, fromEdits, isNoop, normalizeEol, toEdits, transform, transformOffset } from "../ot/textOperation";
 import { isReady, sendLive as send } from "../socket/connection";
 import { CursorRange, removeAllCursors, renderCursors } from "../ui/cursors";
 import { MAX_FILE_LENGTH, isInside } from "../utils/sharedPaths";
-import { readTextFile, toAbsolutePath, toSharedPath, withoutGitIgnored } from "../utils/workspace";
+import {
+  getTabUris, isShown, readTextFile, releasedDocuments, toAbsolutePath, toSharedPath, withoutGitIgnored,
+} from "../utils/workspace";
 import * as mirror from "./mirror";
 import { getLastMove } from "./outbox";
 
@@ -29,7 +31,11 @@ type FileMessage =
   | { type: "CURSOR"; fileId: string; userId: string; ranges: CursorRange[] }
   | { type: "CURSOR_REQUEST"; fileId: string };
 
-type Task = FileMessage | { type: "UNDO"; source: "undo" | "redo" };
+type Task =
+  | FileMessage
+  | { type: "UNDO"; source: "undo" | "redo" }
+  /** Changed on disk while there are unsaved edits in the editor. */
+  | { type: "MERGE"; oldText: string; newText: string };
 
 interface TrackedFile {
   path: string;
@@ -47,6 +53,10 @@ interface TrackedFile {
   /** Update that is being written into the document right now. */
   applying: { expectedText: string; commit: () => void; done: boolean } | null;
   wasDirty: boolean;
+  /** Content of the file on disk, as far as it is contained in the document; null if unknown. */
+  diskText: string | null;
+  /** VS Code is writing the file. */
+  isSaving: boolean;
   /** The document was closed, but some edits still have to reach the server. */
   isClosing: boolean;
   /**
@@ -60,9 +70,12 @@ interface TrackedFile {
 const MAX_APPLY_ATTEMPTS = 100;
 const RETRY_DELAY = 20;       // ms
 const CURSOR_DELAY = 50;      // ms
+const RELOAD_TIME = 1500;     // ms VS Code gets to load a changed file itself
 const REATTACH_DELAY = 400;   // ms
+const RELEASE_DELAY = 100;    // ms, less than REATTACH_DELAY
 const MOVE_TIMEOUT = 10_000;  // ms
 const MISSING_DELAY = 2000;   // ms
+const SAVE_TIMEOUT = 10_000;  // ms
 
 const files = new Map<string, TrackedFile>(); // by path
 let isSyncing = false;
@@ -86,12 +99,32 @@ export function registerEditHandlers(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidOpenTextDocument(trackDocument),
     vscode.workspace.onDidChangeTextDocument(handleDocumentChange),
     vscode.workspace.onDidCloseTextDocument(handleDocumentClose),
+    vscode.workspace.onWillSaveTextDocument(({ document }) => {
+      const file = findFile(document);
+      if(!file) return;
+      file.isSaving = true;
+      setTimeout(() => { file.isSaving = false; }, SAVE_TIMEOUT); // there is no event if saving fails
+    }),
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      const file = findFile(document);
+      if(!file) {
+        trackDocument(document); // for example, saved again after the file was deleted
+        return;
+      }
+      file.isSaving = false;
+      file.diskText = readTextFile(document.uri.fsPath);
+    }),
     vscode.window.onDidChangeTextEditorSelection(({ textEditor }) => {
       if(textEditor === vscode.window.activeTextEditor) scheduleCursor();
     }),
     vscode.window.onDidChangeActiveTextEditor(() => {
       updateContext();
       scheduleCursor();
+    }),
+    vscode.window.tabGroups.onDidChangeTabs(({ opened, closed }) => {
+      if(opened.length > 0) trackDocuments(); // may have been released
+      const uris = new Set(closed.flatMap(getTabUris));
+      if(uris.size > 0) setTimeout(() => releaseDocuments(uris), RELEASE_DELAY);
     }),
     vscode.window.onDidChangeVisibleTextEditors(() => files.forEach((file) => showCursors(file))),
     vscode.commands.registerCommand("sync.undo", () => undo("undo")),
@@ -149,6 +182,10 @@ function trackDocument(document: vscode.TextDocument): void {
   if(!isSyncing || document.isClosed) return;
   const path = toSharedPath(document.uri);
   if(!path || !fs.existsSync(document.uri.fsPath)) return;
+  if(releasedDocuments.has(document)) {
+    if(!document.isDirty && !isShown(document)) return;
+    releasedDocuments.delete(document);
+  }
   for(const { to } of moves) if(to && isInside(path, to)) return; // continues in endMove()
 
   const existing = files.get(path);
@@ -169,29 +206,53 @@ function trackDocument(document: vscode.TextDocument): void {
     return;
   }
 
+  const diskText = readTextFile(document.uri.fsPath);
+  const wasShared = mirror.wasShared(path);
+  // VS Code has not loaded the newest content yet: what the document contains is not a change.
+  const isOutdated = wasShared && !document.isDirty && diskText !== null && diskText !== text;
   const file: TrackedFile = {
     path,
     document,
     sync: createSync(() => file, text),
     openId: "",
     fileId: "",
-    openedText: text,
+    openedText: isOutdated ? null : text,
     tasks: [],
     isProcessing: false,
     applying: null,
     wasDirty: document.isDirty,
+    diskText,
+    isSaving: false,
     isClosing: false,
     revertedText: null,
     cursors: new Map(),
   };
   files.set(path, file);
+  // Changed by a command just before it was opened: the server has to know that first.
+  if(!document.isDirty && wasShared && diskText !== null && !mirror.isSharedContent(path, diskText)) {
+    void mirror.sendUpdate(path, diskText);
+  }
   requestSync(file);
   updateContext();
+}
+
+/** The server may have assigned the paths of open files differently, see requestCheck(). */
+export function reopenFiles(): void {
+  if(!isSyncing) return;
+  for(const file of files.values()) {
+    if(file.fileId) send({ type: "FILE_CLOSE", fileId: file.fileId, path: file.path });
+    requestSync(file);
+  }
+}
+
+export function trackDocuments(): void {
+  vscode.workspace.textDocuments.forEach(trackDocument);
 }
 
 function attachDocument(file: TrackedFile, document: vscode.TextDocument): void {
   file.document = document;
   file.wasDirty = document.isDirty;
+  file.diskText = readTextFile(document.uri.fsPath);
   const text = normalizeEol(document.getText());
   if(text !== file.sync.text) file.sync.localEdit(diff(file.sync.text, text));
   updateContext();
@@ -241,17 +302,20 @@ function handleDocumentChange(event: vscode.TextDocumentChangeEvent): void {
   const newText = normalizeEol(document.getText());
   if(newText === sync.text) return; // e.g. only the line endings or the dirty flag changed
 
+  const isLoaded = wasLoadedFromDisk(event, newText);
+  if(isLoaded) file.diskText = newText;
+
   if(applying && !applying.done && newText === applying.expectedText) {
     applying.commit();
     applying.done = true;
-  } else if(wasLoadedFromDisk(event, newText) && (wasDirty || mirror.isSharedContent(file.path, newText))) {
+  } else if(isLoaded && (wasDirty || mirror.isSharedContent(file.path, newText))) {
     file.revertedText = newText;
     setTimeout(() => reattach(file), REATTACH_DELAY);
     return;
   } else {
     sync.localEdit(describeChange(sync.text, newText, event));
     // Changed by another program: the file on disk is what the others get now.
-    if(!document.isDirty && isSyncing && readTextFile(document.uri.fsPath) === newText) mirror.markShared(file.path, newText);
+    if(isLoaded && isSyncing) mirror.markShared(file.path, newText);
   }
   sendPending(file);
 }
@@ -305,6 +369,19 @@ function handleDocumentClose(document: vscode.TextDocument): void {
   finishClosing(file);
 }
 
+/** The tabs were closed. If VS Code keeps the documents, the files on disk are updated from now on. */
+function releaseDocuments(uris: Set<string>): void {
+  for(const document of vscode.workspace.textDocuments) {
+    if(!uris.has(document.uri.toString()) || document.isClosed || document.isDirty || isShown(document)) continue;
+    const file = findFile(document); // none if the file was deleted, for example
+    if(file && (file.isClosing || isMoving(file))) continue;
+    releasedDocuments.add(document);
+    if(!file) continue;
+    file.isClosing = true;
+    finishClosing(file);
+  }
+}
+
 function finishClosing(file: TrackedFile): void {
   if(!file.isClosing || files.get(file.path) !== file) return;
   if(isSyncing && file.sync.hasUnsentWork()) return; // called again after the next message
@@ -312,7 +389,7 @@ function finishClosing(file: TrackedFile): void {
   if(cursorFile === file) cursorFile = null;
   updateContext();
   if(!isSyncing) return;
-  send({ type: "FILE_CLOSE", fileId: file.fileId, path: file.path });
+  send({ type: "FILE_CLOSE", fileId: file.fileId, path: file.path, hash: mirror.getHash(file.path) });
   // It may have been opened again in the meantime.
   vscode.workspace.textDocuments.forEach(trackDocument);
 }
@@ -362,9 +439,91 @@ function finishMove(from: string, currentPath: string): void {
 export function forgetFiles(path: string): void {
   for(const file of filesIn(path)) {
     files.delete(file.path);
+    if(!file.document.isDirty && !isShown(file.document)) releasedDocuments.add(file.document);
     if(isSyncing) send({ type: "FILE_CLOSE", fileId: file.fileId, path: file.path });
   }
   updateContext();
+}
+
+// -- CHANGES ON DISK --
+
+export function isTracked(path: string): boolean {
+  return files.has(path);
+}
+
+/** True while VS Code is renaming something, or the editors of a renamed file are being moved. */
+export function isAnythingMoving(): boolean {
+  return moves.size > 0;
+}
+
+/**
+ * The file of an open document was changed by a command or another program. Usually VS Code
+ * loads it itself. It does not if the document has unsaved edits, by others for example, or if it
+ * has missed the change. Then the change is merged into the document.
+ * Returns false if it is too early to decide.
+ */
+export function mergeFromDisk(path: string, newText: string, unchangedFor: number): boolean {
+  const file = files.get(path);
+  if(!file || file.revertedText !== null || file.isClosing || file.isSaving) return false;
+  const { diskText, document, sync } = file;
+  if(newText === normalizeEol(document.getText())) {
+    file.diskText = newText;
+    if(sync.synced && !sync.hasUnsentWork()) mirror.markShared(path, newText);
+    return true;
+  }
+  if(newText === diskText) return true;
+  if(unchangedFor < RELOAD_TIME) return false;
+  if(diskText !== null) {
+    file.tasks.push({ type: "MERGE", oldText: diskText, newText });
+    processTasks(file);
+  }
+  file.diskText = newText;
+  mirror.markShared(path, newText);
+  return true;
+}
+
+/** Something was renamed by a command: its open editors continue with the new file. */
+export async function moveEditors(oldPath: string, newPath: string): Promise<void> {
+  const affected = filesIn(oldPath).filter((file) => !file.isClosing);
+  if(affected.length === 0) return;
+  beginMove(oldPath, newPath);
+  const oldTabs: vscode.Tab[] = [];
+  const active = vscode.window.activeTextEditor;
+  let nextActive = active && { document: active.document, viewColumn: active.viewColumn, selection: active.selection };
+  for(const file of affected) {
+    const absolutePath = toAbsolutePath(newPath + file.path.slice(oldPath.length));
+    if(!absolutePath) continue;
+    const oldDocument = file.document;
+    const document = await vscode.workspace.openTextDocument(absolutePath);
+    // Edits that are not saved, or not even sent yet, continue in the new document.
+    const text = normalizeEol(document.getText());
+    if(text !== file.sync.text) {
+      const edit = new vscode.WorkspaceEdit();
+      const end = document.lineAt(document.lineCount - 1).range.end;
+      edit.replace(document.uri, new vscode.Range(new vscode.Position(0, 0), end), file.sync.text);
+      await vscode.workspace.applyEdit(edit);
+    }
+    for(const group of vscode.window.tabGroups.all) {
+      for(const tab of group.tabs) {
+        if(!(tab.input instanceof vscode.TabInputText) || tab.input.uri.toString() !== oldDocument.uri.toString()) continue;
+        oldTabs.push(tab);
+        await vscode.window.showTextDocument(document, { viewColumn: group.viewColumn, preview: false, preserveFocus: true });
+      }
+    }
+    if(nextActive?.document === oldDocument) nextActive = { ...nextActive, document };
+  }
+  endMove(oldPath, newPath);
+  for(const tab of oldTabs) {
+    if(tab.isDirty) { // its text is in the new document: close it without asking
+      await vscode.window.showTextDocument((tab.input as vscode.TabInputText).uri, { viewColumn: tab.group.viewColumn });
+      await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+    } else {
+      await vscode.window.tabGroups.close(tab, true);
+    }
+  }
+  if(nextActive && !nextActive.document.isClosed) {
+    await vscode.window.showTextDocument(nextActive.document, { viewColumn: nextActive.viewColumn, selection: nextActive.selection });
+  }
 }
 
 // -- MESSAGES FROM THE SERVER --
@@ -404,6 +563,13 @@ async function processTask(file: TrackedFile, task: Task): Promise<void> {
     case "UNDO":
       await runUndo(file, task.source);
       return;
+    case "MERGE":
+      await updateDocument(file, () => {
+        const { text } = file.sync;
+        const op = transform(diff(task.oldText, task.newText), diff(task.oldText, text))[0];
+        return { op, commit: () => { if(!isNoop(op)) file.sync.localEdit(op); } };
+      });
+      return;
     case "FILE_REOPEN":
       requestSync(file);
       return;
@@ -426,7 +592,7 @@ async function processTask(file: TrackedFile, task: Task): Promise<void> {
       return;
     case "FILE_EDIT": {
       const op = await updateDocument(file, () => sync.prepareRemoteEdit(task.op, task.rev));
-      if(op) followEdit(file, task.userId, op);
+      if(op && task.userId) followEdit(file, task.userId, op);
       return;
     }
     case "CURSOR":

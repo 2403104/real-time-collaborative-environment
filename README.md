@@ -8,6 +8,7 @@ Edit the same project together in VS Code, in real time. One person starts a ses
 - **Cursors.** You see where the others are, in their own colour and with their name.
 - **Undo for your own edits.** `Ctrl+Z` never removes what somebody else typed.
 - **Whole projects.** Existing files are shared when you start a session. Creating, deleting, renaming and moving files and folders is synced too.
+- **Changes made in a terminal.** `sed`, `mv`, `rm`, `git checkout` and other programs are synced as well. See [README-CLI.md](README-CLI.md).
 - **Bad connections.** You can keep typing while offline. Your edits are merged when the connection is back.
 - **Nothing gets lost.** If joining a session would replace one of your files, your version is moved to `.sync-backup` first.
 
@@ -37,7 +38,7 @@ The status bar shows who is there, for example `4 | ✎ 1 | 👁 2`: four people
 
 - **The session key gives full access to the shared files.** Share it only with people you trust.
 - These are never shared: `.git`, `.vscode`, `.env` files, `node_modules`, build folders (`dist`, `out`, `build`), files excluded by `.gitignore`, binary files and files over 2 MB.
-- Files created, changed or deleted outside of VS Code are not noticed right away. Changes are shared when you open the file or join again; a file deleted that way comes back when you join again.
+- While VS Code is closed nothing is watched. When you join again, new and changed files are shared, but files you deleted meanwhile come back.
 - **Edit > Undo** in the menu is VS Code's own undo, which also undoes edits of others. Use `Ctrl+Z`.
 
 ## How it works
@@ -54,6 +55,7 @@ server/      WebSocket server (TypeScript), stores sessions in MongoDB
 - Every edit is an operation such as `[5, "abc", -2, 10]`: keep 5 characters, insert `abc`, delete 2, keep 10. The server puts all edits of a file in one order and numbers them. An edit based on an older revision is adjusted to those made since (operational transformation), by the server and in the same way by the extension.
 - Positions count UTF-16 units, like VS Code, and every line break as one character.
 - A client sends one edit at a time and collects further ones until it is confirmed.
+- To notice changes made in a terminal, the extension compares the folder with how it looked before. The server merges a changed file with what others have typed meanwhile. [README-CLI.md](README-CLI.md) has the details.
 - The server saves a file 3 seconds after the last edit, when nobody has it open anymore, and when it shuts down.
 
 `textOperation.ts` and the path rules exist in both the server and the extension and have to stay the same. A test checks this.

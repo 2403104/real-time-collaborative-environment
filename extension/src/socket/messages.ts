@@ -1,14 +1,18 @@
 // Passes messages from the server on to the part of the extension that handles them.
 import * as vscode from "vscode";
-import { handleFileMessage, startEditSync } from "../handlers/editHandler";
+import { finishDiskSync, pauseDiskSync, scanBeforeSync, startDiskSync } from "../handlers/diskSync";
+import { handleFileMessage, isAnythingMoving, reopenFiles, startEditSync, trackDocuments } from "../handlers/editHandler";
 import * as mirror from "../handlers/mirror";
-import { confirmChange, resendChanges } from "../handlers/outbox";
+import { confirmChange, isOutboxEmpty, resendChanges } from "../handlers/outbox";
 import {
   handleCreated, handleDeleted, handleRenamed, handleSyncDone, handleSyncStart, requestFolderSync, shareFolder,
-  shareLocalChanges,
 } from "../handlers/treeHandler";
+import { isSyncReady } from "./connection";
 import { saveKey, session } from "../session";
 import { updatePeople } from "../ui/people";
+
+const CHECK_DELAY = 1000; // ms
+const TREE_CHANGES = new Set(["CREATED", "DELETED", "RENAMED"]);
 
 /** The folder still has to be shared, because we have just started the session. */
 let hasToShare = false;
@@ -50,6 +54,7 @@ function startSession(message: { isNew: boolean; sessionKey: string; userId: str
   saveKey(sessionKey);
   if(isNew) {
     offerKey(sessionKey);
+    enqueue(startDiskSync); // before sharing: remembers what is in the folder now
     startEditSync(); // files are uploaded in the background
   } else {
     vscode.window.setStatusBarMessage(`$(check) Joined the session as ${username}`, 5000);
@@ -75,27 +80,62 @@ export function handleSyncMessage(message: any, isCurrent: () => boolean): void 
     return;
   }
   if(message.type === "SYNC_READY") resendChanges(); // right now, before anything newer is sent
-  queue = queue
-    .then(() => isCurrent() ? handleFolderMessage(message) : undefined)
-    .catch((err) => {
-      console.error(`[Sync] Could not process ${message.type}:`, err);
-      vscode.window.showErrorMessage(`Sync: ${err.message}`);
-    });
+  enqueue(async () => {
+    if(isCurrent()) await handleFolderMessage(message);
+  });
+}
+
+/** Everything is being compared, see requestCheck(). */
+let isChecking = false;
+let checkTimer: NodeJS.Timeout | undefined;
+
+/**
+ * This folder may differ from the session, because several people have renamed or deleted the
+ * same things at once. Compares everything as soon as it is quiet, and repairs what is different.
+ */
+export function requestCheck(): void {
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => enqueue(async () => {
+    if(!isSyncReady()) return; // connecting again compares everything anyway
+    await scanBeforeSync();
+    if(!isOutboxEmpty()) {
+      requestCheck();
+      return;
+    }
+    isChecking = true;
+    pauseDiskSync();
+    await requestFolderSync(); // continues with SYNC_START
+  }), CHECK_DELAY);
+}
+
+/** Runs a task that reads or changes the shared folder. */
+export function enqueue(task: () => Promise<void>): Promise<void> {
+  queue = queue.then(task).catch((err) => {
+    console.error("[Sync] Could not update the folder:", err);
+    vscode.window.showErrorMessage(`Sync: ${err.message}`);
+  });
+  return queue;
 }
 
 /** Must not wait for an answer of the server: that would be handled only after this. */
 async function handleFolderMessage(message: any): Promise<void> {
+  for(let i = 0; isAnythingMoving() && i < 500; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  // The server did this before it got what we are still sending, but here it happens afterwards.
+  // For example, a file we have just created in a folder that somebody else was renaming.
+  if(TREE_CHANGES.has(message.type) && !isOutboxEmpty()) requestCheck();
   switch(message.type) {
     case "SYNC_READY":
       if(hasToShare) {
         hasToShare = false;
         shareFolder().catch((err) => vscode.window.showErrorMessage(`Sync: Could not share the folder: ${err.message}`));
       } else {
+        await scanBeforeSync();
+        pauseDiskSync(); // the folder is incomplete until SYNC_DONE
         await requestFolderSync(); // continues with SYNC_START
       }
       break;
     case "SYNC_START":
-      await handleSyncStart(message.extraFiles, isFirstSync);
+      await handleSyncStart(message.extraFiles, message.version, isFirstSync);
       startEditSync(); // the contents follow in the background
       break;
     case "SYNC_FILES":
@@ -105,13 +145,16 @@ async function handleFolderMessage(message: any): Promise<void> {
       handleSyncDone();
       isFirstSync = false;
       mirror.setComplete();
-      await shareLocalChanges();
+      await finishDiskSync();
+      if(isChecking) reopenFiles();
+      isChecking = false;
       break;
     case "TREE_ACK":
-      confirmChange(message.seq, message.ok);
+      confirmChange(message.seq, message);
       break;
     case "CREATED":
       handleCreated(message.files, message.folders);
+      trackDocuments(); // some may still be open from before they were deleted
       break;
     case "FILE_CONTENT":
       handleCreated([message], []);

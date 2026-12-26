@@ -1,6 +1,6 @@
-import { getFileContent, NodeInfo, saveFileContent, withTreeLock } from "../db/operation";
+import { computeHash, getFileContent, NodeInfo, saveFileContent, withTreeLock } from "../db/operation";
 import engine from "../engine";
-import { TextOperation, baseLength, isValidOperation, normalizeEol, toEdits, transform, transformOffset } from "../ot/textOperation";
+import { TextOperation, baseLength, diff, isValidOperation, normalizeEol, toEdits, transform, transformOffset } from "../ot/textOperation";
 import { CursorRange } from "../protocol";
 import { isInside } from "../utils/paths";
 import { updatePresence } from "./presence";
@@ -8,6 +8,7 @@ import { broadcast, broadcastSync, ConnectedUser, getSessionUsers, getUser, next
 
 const SAVE_DELAY = 3000;        // ms after the last edit
 const EDITING_TIMEOUT = 3000;   // ms after the last edit
+const MAX_SNAPSHOTS = 8;
 const MAX_HISTORY = 2000;       // edits kept so that edits based on an older revision can be merged
 
 /** A file that at least one user has open. Its text lives in the C++ engine. */
@@ -20,6 +21,8 @@ export interface OpenFile {
   rev: number;
   length: number;
   history: TextOperation[];               // the last one produced `rev`
+  /** Contents that users may have on disk, newest last. Changes made there refer to one of them. */
+  snapshots: { rev: number; hash: string; content: string }[];
   isDirty: boolean;
   saveTimer: NodeJS.Timeout | null;
   saving: Promise<void>;                  // saves of one file run one after the other
@@ -58,6 +61,13 @@ export function getLastEditId(file: OpenFile, user: ConnectedUser): string | nul
 // -- OPEN AND CLOSE --
 
 export async function openFile(user: ConnectedUser, node: NodeInfo): Promise<OpenFile> {
+  const file = await loadFile(user, node);
+  file.viewers.add(user.clientId);
+  updatePresence(user.sessionKey);
+  return file;
+}
+
+async function loadFile(user: ConnectedUser, node: NodeInfo): Promise<OpenFile> {
   let file = files.get(node.id);
   if(!file) {
     // Missing if another user is creating the file right now: wait for that.
@@ -75,15 +85,15 @@ export async function openFile(user: ConnectedUser, node: NodeInfo): Promise<Ope
         rev: 0,
         length: content.length,
         history: [],
+        snapshots: [],
         isDirty: false,
         saveTimer: null,
         saving: Promise.resolve(),
       };
       files.set(node.id, file);
+      takeSnapshot(file);
     }
   }
-  file.viewers.add(user.clientId);
-  updatePresence(user.sessionKey);
   return file;
 }
 
@@ -165,6 +175,54 @@ export function applyEdit(
   return op;
 }
 
+/** Returns the text. Has to be called whenever it is sent to somebody who writes it to disk. */
+export function takeSnapshot(file: OpenFile): string {
+  const last = file.snapshots[file.snapshots.length - 1];
+  if(last?.rev === file.rev) return last.content;
+  const content = getText(file);
+  file.snapshots.push({ rev: file.rev, hash: computeHash(content), content });
+  if(file.snapshots.length > MAX_SNAPSHOTS) file.snapshots.shift();
+  return content;
+}
+
+export interface DiskUpdate {
+  id: string;
+  /** Hash of the content the file had on the user's disk before the change. */
+  baseHash: unknown;
+  content: string;
+}
+
+/**
+ * A file was changed on a user's disk, by a command or another program. The difference to what
+ * was there before is merged with everything that was typed since. Returns the resulting text
+ * and whether the change is in it: it is not if nobody knows anymore what it was based on; the client then keeps
+ * the user's version as a backup.
+ */
+export async function updateFromDisk(
+  user: ConnectedUser,
+  node: NodeInfo,
+  { id, baseHash, content }: DiskUpdate
+): Promise<{ text: string; isMerged: boolean }> {
+  const file = await loadFile(user, node);
+  // No await until the edit is sent, as in handleFileEdit().
+  const writer = `disk:${user.clientId}`;
+  const current = takeSnapshot(file);
+  // Same content already, or sent again because the confirmation was lost.
+  let isMerged = current === content || lastEditIds.get(`${file.fileId}:${writer}`) === id;
+  if(!isMerged) {
+    const base = [...file.snapshots].reverse().find((snapshot) => snapshot.hash === baseHash);
+    const op = base && diff(base.content, content);
+    const applied = op && applyEdit(file, writer, id, base.rev, op);
+    if(applied) {
+      isMerged = true;
+      broadcast(getViewers(file), { type: "FILE_EDIT", fileId: file.fileId, rev: file.rev, op: applied, userId: "" });
+    }
+  }
+  const text = takeSnapshot(file);
+  await releaseIfUnused(file);
+  return { text, isMerged };
+}
+
 function rememberEditId(key: string, editId: string): void {
   lastEditIds.delete(key); // moves it to the end, so that the oldest entry is always the first
   lastEditIds.set(key, editId);
@@ -224,7 +282,7 @@ function save(file: OpenFile): Promise<void> {
     file.saveTimer = null;
     // Cleared before saving, so that edits arriving meanwhile mark the file dirty again.
     file.isDirty = false;
-    const content = getText(file);
+    const content = takeSnapshot(file);
     try {
       await saveFileContent(file.fileId, content);
     } catch (err: any) {

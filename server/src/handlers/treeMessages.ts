@@ -1,16 +1,24 @@
 // Messages about files and folders on disk.
 import {
-  computeHash, createNodes, deleteNodes, FileData, getAllNodes, getFileContent, getFileContents, getFileHashes, getNode, getNodes,
+  computeHash, createNodes, deleteNodes, FileData, getAllNodes, getFileContents, getFileHashes, getNode, getNodes,
   renameNodes, withTreeLock,
 } from "../db/operation";
 import { normalizeEol } from "../ot/textOperation";
-import { discardFilesIn, getSessionFiles, getText, renameFilesIn } from "../session/openFiles";
+import { discardFilesIn, getSessionFiles, getText, renameFilesIn, takeSnapshot, updateFromDisk } from "../session/openFiles";
 import { SyncMessage, VersionedFile } from "../protocol";
 import { broadcastSync, ConnectedUser, getSessionUsers, nextVersion, sendSync } from "../session/sessionManager";
 import { isInside, isSharedPath, MAX_FILE_LENGTH } from "../utils/paths";
 
 const CHUNK_LENGTH = 1024 * 1024; // characters per SYNC_FILES message
 const FILES_PER_QUERY = 100;
+
+/** `isSame`: the file is now exactly what the client sent. Otherwise its new content was sent back. */
+export interface ChangeResult {
+  ok: boolean;
+  isSame?: boolean;
+  /** Not there anymore: deleted or renamed by somebody else at the same time. */
+  isMissing?: boolean;
+}
 
 function toOthers(user: ConnectedUser, message: SyncMessage): void {
   broadcastSync(getSessionUsers(user.sessionKey), message, user);
@@ -27,33 +35,42 @@ export async function handleCreate(user: ConnectedUser, message: any): Promise<v
   toOthers(user, { type: "CREATED", files: created.files.map((file) => ({ ...file, version })), folders: created.folders });
 }
 
-export async function handleDelete(user: ConnectedUser, message: any): Promise<void> {
-  const { path } = message;
-  if(!isSharedPath(path) || !await deleteNodes(user.workspaceId, path)) return;
-  discardFilesIn(user.sessionKey, path);
-  toOthers(user, { type: "DELETED", path, by: user.username });
+/** A file was changed on disk, by a command or another program. */
+export async function handleUpdate(user: ConnectedUser, message: any): Promise<ChangeResult> {
+  const { path, baseHash, content, seq } = message;
+  if(!isSharedPath(path) || typeof content !== "string" || content.length > MAX_FILE_LENGTH) return { ok: false };
+  const node = await getNode(user.workspaceId, path);
+  if(!node) return { ok: false, isMissing: true };
+  if(node.type !== "file") return { ok: false };
+  const normalized = normalizeEol(content);
+  const { text, isMerged } = await updateFromDisk(user, node, { id: String(seq), baseHash, content: normalized });
+  // Merged with edits of others, or not based on anything known: this is the content now.
+  if(text !== normalized) sendSync(user, { type: "FILE_CONTENT", path, content: text, version: nextVersion() });
+  return { ok: isMerged, isSame: text === normalized };
 }
 
-export async function handleRename(user: ConnectedUser, message: any): Promise<void> {
-  const { oldPath, newPath } = message;
-  if(!isSharedPath(oldPath) || !isSharedPath(newPath) || isInside(newPath, oldPath)) return;
+/*
+ * Two users may delete or rename the same thing at the same time. Whoever is second gets
+ * ok = false: the folder of that user then differs from the session, and the client compares
+ * everything with SYNC_REQUEST.
+ */
 
-  if(!await getNode(user.workspaceId, oldPath)) return; // deleted, or done already and sent again
-  const existing = await getNode(user.workspaceId, newPath);
-  if(existing) {
-    // Somebody else has created it meanwhile. Keep both files: undo the rename for this user.
-    sendSync(user, { type: "ERROR", code: "PATH_EXISTS", message: `${newPath} already exists in the session` });
-    sendSync(user, { type: "RENAMED", oldPath: newPath, newPath: oldPath });
-    if(existing.type === "file") {
-      const open = getSessionFiles(user.sessionKey).find((file) => file.fileId === existing.id);
-      const stored = open ? "" : await getFileContent(existing.id) ?? "";
-      sendSync(user, { type: "FILE_CONTENT", path: newPath, content: open ? getText(open) : stored, version: nextVersion() });
-    }
-    return;
-  }
-  if(!await renameNodes(user.workspaceId, oldPath, newPath)) return;
+export async function handleDelete(user: ConnectedUser, message: any): Promise<ChangeResult> {
+  const { path } = message;
+  if(!isSharedPath(path) || !await deleteNodes(user.workspaceId, path)) return { ok: false };
+  discardFilesIn(user.sessionKey, path);
+  toOthers(user, { type: "DELETED", path, by: user.username });
+  return { ok: true };
+}
+
+export async function handleRename(user: ConnectedUser, message: any): Promise<ChangeResult> {
+  const { oldPath, newPath } = message;
+  if(!isSharedPath(oldPath) || !isSharedPath(newPath) || isInside(newPath, oldPath)) return { ok: false };
+  if(await getNode(user.workspaceId, newPath)) return { ok: false };
+  if(!await renameNodes(user.workspaceId, oldPath, newPath)) return { ok: false }; // is not there anymore
   renameFilesIn(user.sessionKey, oldPath, newPath);
   toOthers(user, { type: "RENAMED", oldPath, newPath });
+  return { ok: true };
 }
 
 /**
@@ -64,16 +81,21 @@ export async function handleRename(user: ConnectedUser, message: any): Promise<v
 export async function handleSyncRequest(user: ConnectedUser, message: any): Promise<void> {
   const local = new Map<string, unknown>(Object.entries(message.files ?? {}));
   const outdated = await withTreeLock(user.workspaceId, async () => {
+    const version = nextVersion();
     const nodes = await getAllNodes(user.workspaceId);
     const fileNodes = nodes.filter((node) => node.type === "file");
     const hashes = await getFileHashes(fileNodes.map((node) => node.id));
     // Open files can be newer than the database.
     for(const file of getSessionFiles(user.sessionKey)) hashes.set(file.fileId, computeHash(getText(file)));
 
+    // The others have this content on disk now, so changes made there can refer to it.
+    for(const file of getSessionFiles(user.sessionKey)) takeSnapshot(file);
+
     const missing = fileNodes.filter((node) => local.get(node.path) !== hashes.get(node.id));
     const known = new Set(fileNodes.map((node) => node.path));
     sendSync(user, {
       type: "SYNC_START",
+      version,
       total: missing.length,
       extraFiles: [...local.keys()].filter((path) => !known.has(path)),
     });
@@ -86,13 +108,13 @@ export async function handleSyncRequest(user: ConnectedUser, message: any): Prom
   for(let i = 0; i < outdated.length && user.syncWs === syncWs; i += FILES_PER_QUERY) {
     const ids = outdated.slice(i, i + FILES_PER_QUERY);
     // Locked for each batch only, so that others can create and rename files in between.
-    const sent = await withTreeLock(user.workspaceId, () => sendContents(user, ids));
+    const sent = await withTreeLock(user.workspaceId, () => sendContents(user, ids, local));
     await sent.done; // wait for slow connections, without blocking anybody else
   }
   sendSync(user, { type: "SYNC_DONE" });
 }
 
-async function sendContents(user: ConnectedUser, ids: string[]): Promise<{ done: Promise<void> }> {
+async function sendContents(user: ConnectedUser, ids: string[], local: Map<string, unknown>): Promise<{ done: Promise<void> }> {
   const version = nextVersion(); // before reading: what is saved meanwhile is newer
   const [nodes, contents] = await Promise.all([getNodes(ids), getFileContents(ids)]);
   const open = new Map(getSessionFiles(user.sessionKey).map((file) => [file.fileId, file]));
@@ -107,8 +129,8 @@ async function sendContents(user: ConnectedUser, ids: string[]): Promise<{ done:
   for(const node of nodes) { // as they are now: some may have been renamed or deleted
     const file = open.get(node.id);
     // Whoever has a file open gets it over /live. What is on its way here would soon be outdated.
-    if(file?.viewers.has(user.clientId)) continue;
-    const content = file ? getText(file) : contents.get(node.id) ?? "";
+    if(file?.viewers.has(user.clientId) && local.has(node.path)) continue;
+    const content = file ? takeSnapshot(file) : contents.get(node.id) ?? "";
     files.push({ path: node.path, content, version });
     length += content.length;
     if(length >= CHUNK_LENGTH) flush();

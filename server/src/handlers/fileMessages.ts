@@ -1,10 +1,10 @@
 // Messages about open files.
-import { createNodes, getNode, withTreeLock } from "../db/operation";
+import { computeHash, createNodes, getNode, withTreeLock } from "../db/operation";
 import { normalizeEol } from "../ot/textOperation";
 import {
-  adjustCursors, applyEdit, closeFile, getFileOf, getLastEditId, getSessionFiles, getText, getViewers, markEditing, openFile,
+  adjustCursors, applyEdit, closeFile, getFileOf, getLastEditId, getSessionFiles, getViewers, markEditing, openFile, takeSnapshot,
 } from "../session/openFiles";
-import { broadcast, broadcastSync, ConnectedUser, getSessionUsers, nextVersion, send, sendError } from "../session/sessionManager";
+import { broadcast, broadcastSync, ConnectedUser, getSessionUsers, nextVersion, send, sendError, sendSync } from "../session/sessionManager";
 import { isSharedPath, MAX_FILE_LENGTH } from "../utils/paths";
 
 /**
@@ -50,7 +50,7 @@ export async function handleFileOpen(user: ConnectedUser, message: any): Promise
     type: "FILE_SYNC",
     openId,
     fileId: file.fileId,
-    content: getText(file),
+    content: takeSnapshot(file),
     version: nextVersion(),
     rev: file.rev,
     lastEditId: getLastEditId(file, user),
@@ -70,7 +70,13 @@ export async function handleFileClose(user: ConnectedUser, message: any): Promis
   const file = getFileOf(user, message.fileId)
     // Closed before FILE_SYNC arrived: the client does not know the fileId yet.
     ?? getFileOf(user, getSessionFiles(user.sessionKey).find((open) => open.path === message.path)?.fileId);
-  if(file) await closeFile(user, file);
+  if(!file) return;
+  // From now on the file on disk of this user follows the session again. `hash` is what it has.
+  const content = takeSnapshot(file);
+  if(typeof message.hash === "string" && (message.hash !== computeHash(content) || message.path !== file.path)) {
+    sendSync(user, { type: "FILE_CONTENT", path: file.path, content, version: nextVersion() });
+  }
+  await closeFile(user, file);
 }
 
 export function handleFileEdit(user: ConnectedUser, message: any): void {

@@ -106,8 +106,26 @@ function listGitIgnored(): Promise<string[]> {
   });
 }
 
+/** Whether a tab shows the document. */
+export function isShown(document: vscode.TextDocument): boolean {
+  const uri = document.uri.toString();
+  return vscode.window.tabGroups.all.some((group) => group.tabs.some((tab) => getTabUris(tab).includes(uri)));
+}
+
+export function getTabUris({ input }: vscode.Tab): string[] {
+  if(input instanceof vscode.TabInputText) return [input.uri.toString()];
+  if(input instanceof vscode.TabInputTextDiff) return [input.original.toString(), input.modified.toString()];
+  return [];
+}
+
+/**
+ * VS Code can keep a document for minutes after its tab was closed. These count as closed:
+ * changing them would make the tab appear again.
+ */
+export const releasedDocuments = new WeakSet<vscode.TextDocument>();
+
 export function isOpen(absolutePath: string): boolean {
-  return vscode.workspace.textDocuments.some(
-    (document) => !document.isClosed && document.uri.scheme === "file" && document.uri.fsPath === absolutePath
+  return vscode.workspace.textDocuments.some((document) =>
+    !document.isClosed && !releasedDocuments.has(document) && document.uri.scheme === "file" && document.uri.fsPath === absolutePath
   );
 }

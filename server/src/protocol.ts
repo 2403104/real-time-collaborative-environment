@@ -16,7 +16,7 @@ export interface PresenceFile {
 }
 
 /** Increase this whenever server and extension have to be updated together. */
-export const PROTOCOL_VERSION = "2";
+export const PROTOCOL_VERSION = "3";
 
 /** Contents carry a version, see nextVersion(). */
 export type VersionedFile = FileData & { version: number };
@@ -29,6 +29,7 @@ export type LiveMessage =
   // Open files. After FILE_SYNC they are addressed by fileId, which survives renaming.
   | { type: "FILE_SYNC"; openId: string; fileId: string; content: string; version: number; rev: number; lastEditId: string | null }
   | { type: "FILE_MISSING"; openId: string }
+  /** `userId` is empty if the file was changed on disk, not in an editor. */
   | { type: "FILE_EDIT"; fileId: string; rev: number; op: TextOperation; userId: string }
   | { type: "FILE_ACK"; fileId: string; id: string; rev: number }
   | { type: "FILE_REOPEN"; fileId: string }
@@ -38,10 +39,10 @@ export type LiveMessage =
 /** What the server sends on /sync: everything about files on disk. */
 export type SyncMessage =
   | { type: "SYNC_READY" }
-  | { type: "SYNC_START"; total: number; extraFiles: string[] }
+  | { type: "SYNC_START"; version: number; total: number; extraFiles: string[] }
   | { type: "SYNC_FILES"; files: VersionedFile[]; folders: string[] }
   | { type: "SYNC_DONE" }
-  | { type: "TREE_ACK"; seq: number; ok: boolean }
+  | { type: "TREE_ACK"; seq: number; ok: boolean; isSame?: boolean }
   | { type: "CREATED"; files: VersionedFile[]; folders: string[] }
   | { type: "DELETED"; path: string; by: string }
   | { type: "RENAMED"; oldPath: string; newPath: string }

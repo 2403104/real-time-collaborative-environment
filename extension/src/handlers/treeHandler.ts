@@ -4,6 +4,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { session } from "../session";
 import { isReady, sendSync } from "../socket/connection";
+import { requestCheck } from "../socket/messages";
 import { hashText, listShared, readTextFile, toAbsolutePath, toSharedPath, withoutGitIgnored } from "../utils/workspace";
 import { beginMove, endMove, forgetFiles } from "./editHandler";
 import * as mirror from "./mirror";
@@ -66,7 +67,7 @@ export function registerTreeHandlers(context: vscode.ExtensionContext): void {
   );
 }
 
-function sendDelete(sharedPath: string): void {
+export function sendDelete(sharedPath: string): void {
   if(!session.key) return;
   forgetFiles(sharedPath);
   mirror.forgetShared(sharedPath);
@@ -86,7 +87,7 @@ async function shareCreated(uri: vscode.Uri): Promise<void> {
 }
 
 /** Sends files in chunks and returns how many had to be left out (binary or too large). */
-async function sendFiles(
+export async function sendFiles(
   paths: string[],
   folders: string[],
   onProgress: (count: number) => void = () => {}
@@ -96,16 +97,19 @@ async function sendFiles(
   let skipped = 0;
   let hasEnded = false; // the session
   const onTheWay = new Set<Promise<void>>();
+  for(const folder of folders) mirror.addFolder(folder);
   const flush = async () => {
     if(files.length === 0 && folders.length === 0) return;
-    const chunk = files;
+    const chunk = files.map((file) => mirror.track({ ...file }));
     const sessionKey = session.key;
-    const sent: Promise<void> = sendChange({ type: "CREATE", files, folders }).then((ok) => {
+    const sent: Promise<void> = sendChange({ type: "CREATE", files, folders }).then(({ ok }) => {
       onTheWay.delete(sent);
       onProgress(chunk.length);
+      chunk.forEach(mirror.untrack);
       if(session.key !== sessionKey) hasEnded = true;
       // Only now: a file that is recorded as shared but unknown to the server counts as deleted.
-      else if(ok) for(const file of chunk) if(!mirror.wasShared(file.path)) mirror.markShared(file.path, file.content);
+      else if(ok) for(const file of chunk) if(file.path && !mirror.wasShared(file.path)) mirror.markShared(file.path, file.content);
+      // What others have renamed or deleted meanwhile is checked, see handleFolderMessage() in messages.ts.
     });
     onTheWay.add(sent);
     files = [];
@@ -133,20 +137,22 @@ async function sendFiles(
 
 // -- STARTING A SESSION --
 
+/** Asks before sharing a lot, for example a data set. */
+export async function confirmSharing(count: number): Promise<boolean> {
+  if(count <= MANY_FILES) return true;
+  const choice = await vscode.window.showWarningMessage(
+    `Share ${count} files?`, { modal: true, detail: "Otherwise a file is shared when you open it." }, "Share All"
+  );
+  return choice === "Share All";
+}
+
 /** Shares everything that is in the folder already. */
 export async function shareFolder(): Promise<void> {
   const all = await listShared();
   const paths = await withoutGitIgnored(all.files);
   const folders = await withoutGitIgnored(all.folders);
   if(paths.length === 0 && folders.length === 0) return;
-  if(paths.length > MANY_FILES) {
-    const choice = await vscode.window.showWarningMessage(
-      `Share all ${paths.length} files of this folder?`,
-      { modal: true, detail: "Otherwise a file is shared when you open it." },
-      "Share All"
-    );
-    if(!choice) return;
-  }
+  if(!await confirmSharing(paths.length)) return;
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: `Sync: Sharing ${paths.length} files` },
     async (progress) => {
@@ -171,6 +177,9 @@ export async function requestFolderSync(): Promise<void> {
     const content = absolutePath ? readTextFile(absolutePath) : null;
     if(content !== null) files[sharedPath] = hashText(content);
   }
+  // Missing here means that we need them again, not that they were deleted for everybody.
+  const existing = new Set(all);
+  for(const sharedPath of mirror.getSharedFiles()) if(!existing.has(sharedPath)) mirror.forgetShared(sharedPath);
   localFiles = files;
   sendSync({ type: "SYNC_REQUEST", files });
 }
@@ -178,11 +187,12 @@ export async function requestFolderSync(): Promise<void> {
 let localFiles: Record<string, string> = {};
 
 /** `extraFiles` exist here but not in the session. */
-export async function handleSyncStart(extraFiles: string[], isFirstSync: boolean): Promise<void> {
+export async function handleSyncStart(extraFiles: string[], version: number, isFirstSync: boolean): Promise<void> {
   const createdHere: string[] = [];
   for(const sharedPath of extraFiles) {
     const absolutePath = toAbsolutePath(sharedPath);
     if(!absolutePath || !(sharedPath in localFiles)) continue;
+    if(mirror.hasVersion(sharedPath, version)) continue; // opened, and thereby shared, in the meantime
     if(isFirstSync) {
       mirror.backUpFile(sharedPath);
       removeEmptyFolders(path.dirname(sharedPath));
@@ -217,21 +227,6 @@ export function handleSyncDone(): void {
   localFiles = {};
 }
 
-/**
- * Files that were changed here while not connected. As open documents they are compared and
- * merged like any other; VS Code closes documents without an editor by itself after a while.
- */
-export async function shareLocalChanges(): Promise<void> {
-  const paths = changedHere;
-  changedHere = [];
-  for(const sharedPath of paths) {
-    const absolutePath = toAbsolutePath(sharedPath);
-    if(absolutePath) await vscode.workspace.openTextDocument(absolutePath);
-  }
-}
-
-let changedHere: string[] = [];
-
 // -- CHANGES BY OTHERS --
 
 export function handleCreated(files: (FileData & { version: number })[], folders: string[]): void {
@@ -249,9 +244,7 @@ export function handleCreated(files: (FileData & { version: number })[], folders
   for(const { path: originalPath, content, version } of files) {
     const sharedPath = redirect(originalPath);
     if(!sharedPath) continue;
-    attempt(sharedPath, () => {
-      if(!mirror.writeFile(sharedPath, content, version)) changedHere.push(sharedPath);
-    });
+    attempt(sharedPath, () => mirror.writeFile(sharedPath, content, version));
   }
 }
 
@@ -274,7 +267,11 @@ export async function handleDeleted(sharedPath: string): Promise<void> {
 export async function handleRenamed(oldPath: string, newPath: string): Promise<void> {
   const from = toAbsolutePath(oldPath);
   const to = toAbsolutePath(newPath);
-  if(!from || !to || !fs.existsSync(from)) return;
+  if(!from || !to) return;
+  if(!fs.existsSync(from)) { // renamed or deleted here at the same time
+    requestCheck();
+    return;
+  }
   if(fs.existsSync(to)) mirror.backUpFile(newPath); // exists only here, for example a binary file
   fs.mkdirSync(path.dirname(to), { recursive: true });
   // Through VS Code, because open editors follow and keep their unsaved text.
@@ -284,6 +281,6 @@ export async function handleRenamed(oldPath: string, newPath: string): Promise<v
   edit.renameFile(vscode.Uri.file(from), vscode.Uri.file(to));
   if(!await vscode.workspace.applyEdit(edit)) {
     ownRenames.delete(key);
-    vscode.window.showErrorMessage(`Sync: Could not rename ${oldPath} to ${newPath}`);
+    requestCheck();
   }
 }

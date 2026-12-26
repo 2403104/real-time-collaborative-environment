@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { registerDiskSync } from "./handlers/diskSync";
 import { registerEditHandlers } from "./handlers/editHandler";
 import { initMirror, isKnownSession } from "./handlers/mirror";
 import { registerTreeHandlers } from "./handlers/treeHandler";
@@ -12,6 +13,7 @@ export function activate(context: vscode.ExtensionContext): void {
   registerPeople(context);
   registerTreeHandlers(context);
   registerEditHandlers(context);
+  registerDiskSync(context);
   context.subscriptions.push(
     vscode.commands.registerCommand("sync.newSession", newSession),
     vscode.commands.registerCommand("sync.joinSession", askAndJoin),

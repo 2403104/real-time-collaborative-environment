@@ -6,6 +6,7 @@
  */
 import WebSocket from "ws";
 import * as vscode from "vscode";
+import { stopDiskSync } from "../handlers/diskSync";
 import { pauseEditSync, stopEditSync } from "../handlers/editHandler";
 import { storeNow } from "../handlers/mirror";
 import { clearOutbox } from "../handlers/outbox";
@@ -14,7 +15,7 @@ import { clearPeople, showConnectionState } from "../ui/people";
 import { handleLiveMessage, handleSyncMessage } from "./messages";
 
 /** Has to be the same as PROTOCOL_VERSION of the server. */
-const PROTOCOL_VERSION = "2";
+const PROTOCOL_VERSION = "3";
 const MAX_RECONNECT_ATTEMPTS = 20;
 const MAX_RECONNECT_DELAY = 30_000;
 /** The server pings every 30 seconds. Without any sign of life a connection is dead. */
@@ -188,6 +189,7 @@ export function disconnect(): void {
   socket?.close(1000);
   storeNow();
   session.key = "";
+  stopDiskSync();
   clearOutbox();
   stopEditSync();
   clearPeople();
@@ -203,6 +205,10 @@ export function sendLive(message: object): void {
   if(isReady()) live!.send(JSON.stringify(message));
 }
 
+export function isSyncReady(): boolean {
+  return syncReady && sync?.readyState === WebSocket.OPEN;
+}
+
 export function sendSync(message: object): void {
-  if(syncReady && sync?.readyState === WebSocket.OPEN) sync.send(JSON.stringify(message));
+  if(isSyncReady()) sync!.send(JSON.stringify(message));
 }
