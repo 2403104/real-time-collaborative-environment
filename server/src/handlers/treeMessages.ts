@@ -1,12 +1,13 @@
 // Messages about files and folders on disk.
+import config from "../config";
 import {
-  computeHash, createNodes, deleteNodes, FileData, getAllNodes, getFileContents, getFileHashes, getNode, getNodes,
+  computeHash, createNodes, deleteNodes, FileData, getAllNodes, getFileContents, getFileHashes, getNode, getNodes, getUsage,
   renameNodes, withTreeLock,
 } from "../db/operation";
 import { normalizeEol } from "../ot/textOperation";
 import { discardFilesIn, getSessionFiles, getText, renameFilesIn, takeSnapshot, updateFromDisk } from "../session/openFiles";
 import { SyncMessage, VersionedFile } from "../protocol";
-import { broadcastSync, ConnectedUser, getSessionUsers, nextVersion, sendSync } from "../session/sessionManager";
+import { broadcastSync, ConnectedUser, getSessionUsers, nextVersion, sendError, sendSync } from "../session/sessionManager";
 import { isInside, isSharedPath, MAX_FILE_LENGTH } from "../utils/paths";
 
 const CHUNK_LENGTH = 1024 * 1024; // characters per SYNC_FILES message
@@ -18,21 +19,38 @@ export interface ChangeResult {
   isSame?: boolean;
   /** Not there anymore: deleted or renamed by somebody else at the same time. */
   isMissing?: boolean;
+  /** The session is full. Trying again does not help. */
+  isRefused?: boolean;
 }
 
 function toOthers(user: ConnectedUser, message: SyncMessage): void {
-  broadcastSync(getSessionUsers(user.sessionKey), message, user);
+  broadcastSync(getSessionUsers(user.workspaceId), message, user);
 }
 
-export async function handleCreate(user: ConnectedUser, message: any): Promise<void> {
+/** Whether there is space for more files. If not, the user is told. Has to be called with the tree locked. */
+export async function checkSpace(user: ConnectedUser, files: FileData[], folderCount: number): Promise<boolean> {
+  const { filesPerSession, megabytesPerSession } = config.limits;
+  const { nodes, size } = await getUsage(user.workspaceId);
+  const added = files.reduce((sum, { content }) => sum + content.length, 0);
+  if((!filesPerSession || nodes + files.length + folderCount <= filesPerSession)
+    && (!megabytesPerSession || size + added <= megabytesPerSession * 1024 * 1024)) return true;
+  sendError(user.ws, "SESSION_TOO_LARGE",
+    `The session is full (${filesPerSession} files or ${megabytesPerSession} MB). New files are not shared anymore.`);
+  return false;
+}
+
+export async function handleCreate(user: ConnectedUser, message: any): Promise<ChangeResult> {
   const files: FileData[] = (Array.isArray(message.files) ? message.files : [])
     .filter((file: any) => isSharedPath(file?.path) && typeof file.content === "string" && file.content.length <= MAX_FILE_LENGTH)
     .map(({ path, content }: FileData) => ({ path, content: normalizeEol(content) }));
   const folders: string[] = (Array.isArray(message.folders) ? message.folders : []).filter(isSharedPath);
+  if(files.length + folders.length > 0 && !await checkSpace(user, files, folders.length)) return { ok: false, isRefused: true };
   const version = nextVersion(); // before creating: somebody may open and change a file right after
   const created = await createNodes(user.workspaceId, files, folders);
-  if(created.files.length === 0 && created.folders.length === 0) return;
-  toOthers(user, { type: "CREATED", files: created.files.map((file) => ({ ...file, version })), folders: created.folders });
+  if(created.files.length > 0 || created.folders.length > 0) {
+    toOthers(user, { type: "CREATED", files: created.files.map((file) => ({ ...file, version })), folders: created.folders });
+  }
+  return { ok: true };
 }
 
 /** A file was changed on disk, by a command or another program. */
@@ -58,7 +76,7 @@ export async function handleUpdate(user: ConnectedUser, message: any): Promise<C
 export async function handleDelete(user: ConnectedUser, message: any): Promise<ChangeResult> {
   const { path } = message;
   if(!isSharedPath(path) || !await deleteNodes(user.workspaceId, path)) return { ok: false };
-  discardFilesIn(user.sessionKey, path);
+  discardFilesIn(user.workspaceId, path);
   toOthers(user, { type: "DELETED", path, by: user.username });
   return { ok: true };
 }
@@ -68,7 +86,7 @@ export async function handleRename(user: ConnectedUser, message: any): Promise<C
   if(!isSharedPath(oldPath) || !isSharedPath(newPath) || isInside(newPath, oldPath)) return { ok: false };
   if(await getNode(user.workspaceId, newPath)) return { ok: false };
   if(!await renameNodes(user.workspaceId, oldPath, newPath)) return { ok: false }; // is not there anymore
-  renameFilesIn(user.sessionKey, oldPath, newPath);
+  renameFilesIn(user.workspaceId, oldPath, newPath);
   toOthers(user, { type: "RENAMED", oldPath, newPath });
   return { ok: true };
 }
@@ -86,10 +104,10 @@ export async function handleSyncRequest(user: ConnectedUser, message: any): Prom
     const fileNodes = nodes.filter((node) => node.type === "file");
     const hashes = await getFileHashes(fileNodes.map((node) => node.id));
     // Open files can be newer than the database.
-    for(const file of getSessionFiles(user.sessionKey)) hashes.set(file.fileId, computeHash(getText(file)));
+    for(const file of getSessionFiles(user.workspaceId)) hashes.set(file.fileId, computeHash(getText(file)));
 
     // The others have this content on disk now, so changes made there can refer to it.
-    for(const file of getSessionFiles(user.sessionKey)) takeSnapshot(file);
+    for(const file of getSessionFiles(user.workspaceId)) takeSnapshot(file);
 
     const missing = fileNodes.filter((node) => local.get(node.path) !== hashes.get(node.id));
     const known = new Set(fileNodes.map((node) => node.path));
@@ -117,7 +135,7 @@ export async function handleSyncRequest(user: ConnectedUser, message: any): Prom
 async function sendContents(user: ConnectedUser, ids: string[], local: Map<string, unknown>): Promise<{ done: Promise<void> }> {
   const version = nextVersion(); // before reading: what is saved meanwhile is newer
   const [nodes, contents] = await Promise.all([getNodes(ids), getFileContents(ids)]);
-  const open = new Map(getSessionFiles(user.sessionKey).map((file) => [file.fileId, file]));
+  const open = new Map(getSessionFiles(user.workspaceId).map((file) => [file.fileId, file]));
   let done = Promise.resolve();
   let files: VersionedFile[] = [];
   let length = 0;

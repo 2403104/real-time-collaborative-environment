@@ -19,6 +19,7 @@ Object.assign(db, {
   getNode: async (workspaceId: string, path: string) => ({ id: `${workspaceId}/${path}`, path, type: "file" }),
   getFileContent: async (id: string) => stored.get(id) ?? null,
   saveFileContent: async (id: string, content: string) => void stored.set(id, content),
+  touchWorkspace: async () => {},
 });
 
 const statistics = { edits: 0, undos: 0, reconnects: 0, restarts: 0, collisions: 0, cursors: 0 };
@@ -49,7 +50,7 @@ class Client {
       send: (data: string) => { if(this.user?.ws === ws) this.fromServer.push(JSON.parse(data)); },
       terminate: () => {},
     };
-    this.user = addUser({ ws, clientId: this.name, username: this.name, sessionKey: this.session, workspaceId: this.session, enqueueLive: () => {} });
+    this.user = addUser({ ws, clientId: this.name, username: this.name, workspaceId: this.session, isOwner: false, enqueueLive: () => {} });
     this.open();
   }
 
@@ -62,8 +63,7 @@ class Client {
   /** `arrives`: whether messages on their way still reach the server. */
   async disconnect(arrives: boolean): Promise<void> {
     while(arrives && this.toServer.length > 0) await this.serverStep();
-    const { ws } = this.user!;
-    await onDisconnect(ws);
+    await onDisconnect(this.user!);
     this.user = null;
     this.toServer = [];
     this.fromServer = [];

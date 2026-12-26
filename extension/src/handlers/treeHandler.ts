@@ -48,7 +48,7 @@ export function registerTreeHandlers(context: vscode.ExtensionContext): void {
         const newPath = toSharedPath(newUri);
         if(oldPath && newPath) {
           mirror.renameShared(oldPath, newPath);
-          if(!ownRenames.delete(`${oldUri.fsPath}\n${newUri.fsPath}`) && session.key) {
+          if(!ownRenames.delete(`${oldUri.fsPath}\n${newUri.fsPath}`) && session.id) {
             sendChange({ type: "RENAME", oldPath, newPath });
           }
           endMove(oldPath, newPath);
@@ -69,7 +69,7 @@ export function registerTreeHandlers(context: vscode.ExtensionContext): void {
 }
 
 export function sendDelete(sharedPath: string): void {
-  if(!session.key) return;
+  if(!session.id) return;
   forgetFiles(sharedPath);
   mirror.forgetShared(sharedPath);
   sendChange({ type: "DELETE", path: sharedPath });
@@ -77,7 +77,7 @@ export function sendDelete(sharedPath: string): void {
 
 async function shareCreated(uri: vscode.Uri): Promise<void> {
   const sharedPath = toSharedPath(uri);
-  if(!sharedPath || !session.key) return;
+  if(!sharedPath || !session.id) return;
   const stat = fs.statSync(uri.fsPath, { throwIfNoEntry: false });
   if(stat?.isDirectory()) {
     const { files, folders } = await listShared(sharedPath);
@@ -87,7 +87,7 @@ async function shareCreated(uri: vscode.Uri): Promise<void> {
   }
 }
 
-/** Sends files in chunks and returns how many had to be left out (binary or too large). */
+/** Sends files in chunks and returns how many were left out (binary, too large or no space in the session). */
 export async function sendFiles(
   paths: string[],
   folders: string[],
@@ -102,12 +102,13 @@ export async function sendFiles(
   const flush = async () => {
     if(files.length === 0 && folders.length === 0) return;
     const chunk = files.map((file) => mirror.track({ ...file }));
-    const sessionKey = session.key;
-    const sent: Promise<void> = sendChange({ type: "CREATE", files, folders }).then(({ ok }) => {
+    const sessionId = session.id;
+    const sent: Promise<void> = sendChange({ type: "CREATE", files, folders }).then(({ ok, isRefused }) => {
       onTheWay.delete(sent);
       onProgress(chunk.length);
+      if(isRefused) skipped += chunk.length;
       chunk.forEach(mirror.untrack);
-      if(session.key !== sessionKey) hasEnded = true;
+      if(session.id !== sessionId) hasEnded = true;
       // Only now: a file that is recorded as shared but unknown to the server counts as deleted.
       else if(ok) for(const file of chunk) if(file.path && !mirror.wasShared(file.path)) mirror.markShared(file.path, file.content);
       // What others have renamed or deleted meanwhile is checked, see handleFolderMessage() in messages.ts.
@@ -154,12 +155,12 @@ export async function shareFolder(): Promise<void> {
   const folders = await withoutGitIgnored(all.folders);
   if(paths.length === 0 && folders.length === 0) return;
   if(!await confirmSharing(paths.length)) return;
-  const sessionKey = session.key;
+  const sessionId = session.id;
   const progress = showFileProgress("Sharing the workspace", paths.length);
   try {
     const skipped = await sendFiles(paths, folders, progress.add);
-    if(session.key !== sessionKey) return;
-    const reason = skipped > 0 ? ` ${countFiles(skipped)} not shared: binary or larger than 2 MB.` : "";
+    if(session.id !== sessionId) return;
+    const reason = skipped > 0 ? ` ${countFiles(skipped)} not shared: binary, larger than 2 MB, or the session is full.` : "";
     showInfo(`Workspace synced: ${countFiles(paths.length - skipped)} shared.${reason}`);
   } finally {
     progress.close();
@@ -253,6 +254,7 @@ export function handleCreated(files: (FileData & { version: number })[], folders
 }
 
 export async function handleDeleted(sharedPath: string): Promise<void> {
+  if(mirror.isOtherFile(sharedPath)) return; // was left out here
   const absolutePath = toAbsolutePath(sharedPath);
   forgetFiles(sharedPath);
   if(absolutePath && fs.existsSync(absolutePath)) {
@@ -271,12 +273,31 @@ export async function handleDeleted(sharedPath: string): Promise<void> {
 export async function handleRenamed(oldPath: string, newPath: string): Promise<void> {
   const from = toAbsolutePath(oldPath);
   const to = toAbsolutePath(newPath);
-  if(!from || !to) return;
-  if(!fs.existsSync(from)) { // renamed or deleted here at the same time
+  // Renamed or deleted here at the same time, or left out because of its name.
+  if(!from || !fs.existsSync(from) || mirror.isOtherFile(oldPath)) {
     requestCheck();
     return;
   }
-  if(fs.existsSync(to)) mirror.backUpFile(newPath); // exists only here, for example a binary file
+  const leaveOut = () => {
+    mirror.backUpFile(oldPath);
+    forgetFiles(oldPath);
+    mirror.forgetShared(oldPath);
+  };
+  if(!to) {
+    mirror.isImpossible(newPath); // tells the user
+    leaveOut();
+    return;
+  }
+  const fromStat = fs.statSync(from, { bigint: true });
+  const toStat = fs.statSync(to, { bigint: true, throwIfNoEntry: false });
+  // On Windows and macOS "a.txt" exists already if "A.txt" is renamed to it: it is the same file.
+  if(toStat && (toStat.ino !== fromStat.ino || toStat.dev !== fromStat.dev)) {
+    if(mirror.isImpossible(newPath)) { // cannot be here next to the other file
+      leaveOut();
+      return;
+    }
+    mirror.backUpFile(newPath); // exists only here, for example a binary file
+  }
   fs.mkdirSync(path.dirname(to), { recursive: true });
   // Through VS Code, because open editors follow and keep their unsaved text.
   const key = `${from}\n${to}`;

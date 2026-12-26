@@ -8,6 +8,7 @@ import {
   countFiles, handleCreated, handleDeleted, handleRenamed, handleSyncDone, handleSyncStart, requestFolderSync, shareFolder,
 } from "../handlers/treeHandler";
 import { isSyncReady } from "./connection";
+import { becomeOwner, claimOwner, saveOwnerToken } from "./owner";
 import { saveKey, session } from "../session";
 import { notifyDeleted, showFileProgress, showInfo } from "../ui/notifications";
 import { updatePeople } from "../ui/people";
@@ -23,8 +24,14 @@ let isJoining = false;
 /** We have joined a session for the first time, and its content is not complete yet. */
 let isFirstSync = false;
 
+const ERROR_PAUSE = 30_000; // ms
+const lastErrors = new Map<string, number>(); // time by code
+
 function showError(message: { code: string; message: string }): void {
   console.error(`[Sync] ${message.code}: ${message.message}`);
+  // Hundreds of files can fail for the same reason.
+  if(session.id && Date.now() - (lastErrors.get(message.code) ?? 0) < ERROR_PAUSE) return;
+  lastErrors.set(message.code, Date.now());
   vscode.window.showErrorMessage(`Sync: ${message.message}`);
 }
 
@@ -38,6 +45,12 @@ export function handleLiveMessage(message: any): void {
     case "PRESENCE":
       updatePeople(message.users, message.files);
       break;
+    case "OWNER":
+      becomeOwner();
+      break;
+    case "KEY_CHANGED":
+      changeKey(message);
+      break;
     case "ERROR":
       showError(message);
       break;
@@ -46,16 +59,27 @@ export function handleLiveMessage(message: any): void {
   }
 }
 
-function startSession(message: { isNew: boolean; sessionKey: string; userId: string; username: string }): void {
-  const { isNew, sessionKey, userId, username } = message;
-  const isReconnect = session.key === sessionKey;
-  Object.assign(session, { key: sessionKey, userId, username });
+interface SessionReady {
+  isNew: boolean;
+  sessionId: string;
+  sessionKey: string;
+  ownerToken?: string;
+  userId: string;
+  username: string;
+}
+
+function startSession(message: SessionReady): void {
+  const { isNew, sessionId, sessionKey, ownerToken, userId, username } = message;
+  const isReconnect = session.id === sessionId;
+  Object.assign(session, { id: sessionId, key: sessionKey, userId, username });
+  if(ownerToken) saveOwnerToken(sessionId, ownerToken);
+  else claimOwner(sessionId); // the server has to know it again on every connection
   if(isReconnect) return; // continues with SYNC_READY
 
   hasToShare = isNew;
   isJoining = !isNew;
-  isFirstSync = !isNew && !mirror.isKnownSession(sessionKey);
-  mirror.loadShared(sessionKey, !isFirstSync);
+  isFirstSync = !isNew && !mirror.isKnownSession(session);
+  mirror.loadShared(!isFirstSync);
   saveKey(sessionKey);
   if(isNew) {
     offerKey(sessionKey);
@@ -64,6 +88,18 @@ function startSession(message: { isNew: boolean; sessionKey: string; userId: str
   } else {
     showInfo(`Connected. You joined the session as ${username}.`);
   }
+}
+
+function changeKey({ sessionKey, by }: { sessionKey: string; by: string }): void {
+  session.key = sessionKey;
+  saveKey(sessionKey);
+  mirror.store();
+  const message = session.isOwner
+    ? "Sync: The session has a new key. The old one does not work anymore."
+    : `Sync: ${by} changed the session key. You stay connected.`;
+  vscode.window.showInformationMessage(message, "Copy Session Key").then((choice) => {
+    if(choice) vscode.env.clipboard.writeText(sessionKey);
+  });
 }
 
 async function offerKey(sessionKey: string): Promise<void> {
@@ -140,9 +176,9 @@ export function enqueue(task: () => Promise<void>): Promise<void> {
 
 /** In small steps, so that the progress is visible and the extension stays responsive. */
 async function writeFiles(files: any[], folders: string[]): Promise<void> {
-  const sessionKey = session.key;
+  const sessionId = session.id;
   handleCreated([], folders);
-  for(let i = 0; i < files.length && session.key === sessionKey; i += FILES_PER_STEP) {
+  for(let i = 0; i < files.length && session.id === sessionId; i += FILES_PER_STEP) {
     const step = files.slice(i, i + FILES_PER_STEP);
     handleCreated(step, []);
     transfer?.progress.add(step.length);

@@ -1,24 +1,40 @@
 import fs from "fs";
 import http from "http";
 import https from "https";
+import { Duplex } from "stream";
 import express from "express";
 import { WebSocket, WebSocketServer } from "ws";
 
 import config from "./config";
-import { connectMongo, disconnectMongo } from "./db/mongo";
-import { onConnection, onSyncConnection } from "./handlers/onConnection";
+import { connectMongo, disconnectMongo, isMongoConnected } from "./db/mongo";
+import { onLiveHello, onSyncHello, refuseVersion } from "./handlers/onConnection";
 import { onDisconnect } from "./handlers/onDisconnect";
 import { onLiveMessage } from "./handlers/onLiveMessage";
 import { onSyncMessage } from "./handlers/onSyncMessage";
+import { startCleanup } from "./session/cleanup";
+import { acquireConnection, getAddress, releaseConnection } from "./session/limits";
 import { saveAll } from "./session/openFiles";
-import { ConnectedUser, getUserFromWs } from "./session/sessionManager";
+import { ConnectedUser } from "./session/sessionManager";
+import { handleSocket } from "./session/socket";
 
 const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
 const HEARTBEAT_INTERVAL = 30_000; // ms
+const SHUTDOWN_TIMEOUT = 20_000;   // ms
+const SERVICE_RESTART = 1012;      // close code; clients connect again
 
 const app = express();
+app.disable("x-powered-by");
+app.get("/", (req, res) => {
+  res.type("text").send("SyncStream server is running. Set sync.serverUrl in VS Code to this address, starting with wss:// or ws://.");
+});
+/** The process works. Hosts restart the server if this fails, so it does not depend on the database. */
 app.get("/health", (req, res) => {
-  res.status(200).send("OK");
+  res.type("text").send("OK");
+});
+/** Everything works, for monitoring. */
+app.get("/ready", (req, res) => {
+  const isReady = isMongoConnected() && !isShuttingDown;
+  res.status(isReady ? 200 : 503).type("text").send(isReady ? "OK" : "No connection to the database");
 });
 
 const { tlsCert, tlsKey } = config.server;
@@ -34,63 +50,69 @@ const server = tlsCert && tlsKey
 const liveServer = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_MESSAGE_BYTES });
 const syncServer = new WebSocketServer({ noServer: true, perMessageDeflate: { threshold: 1024 }, maxPayload: MAX_MESSAGE_BYTES });
 
+function rejectUpgrade(socket: Duplex, status: string): void {
+  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+}
+
 server.on("upgrade", (req, socket, head) => {
-  const path = (req.url ?? "").split("?")[0];
+  socket.on("error", () => socket.destroy());
+  const [path, query = ""] = (req.url ?? "").split("?");
   const target = path === "/live" ? liveServer : path === "/sync" ? syncServer : null;
-  if(!target) {
-    socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-    return;
-  }
-  target.handleUpgrade(req, socket, head, (ws) => target.emit("connection", ws, req));
+  if(!target) return rejectUpgrade(socket, "404 Not Found");
+  if(isShuttingDown) return rejectUpgrade(socket, "503 Service Unavailable");
+  const address = getAddress(req);
+  if(!acquireConnection(address)) return rejectUpgrade(socket, "429 Too Many Requests");
+  socket.once("close", () => releaseConnection(address));
+  target.handleUpgrade(req, socket, head, (ws) => {
+    alive.add(ws);
+    ws.on("pong", () => alive.add(ws));
+    if(query.includes("protocol=")) { // extensions up to 0.3 sent everything in the address
+      ws.on("error", () => {});
+      refuseVersion(ws);
+    } else if(target === liveServer) {
+      acceptLive(ws, address);
+    } else {
+      acceptSync(ws);
+    }
+  });
 });
 
 const alive = new WeakSet<WebSocket>();
 let isShuttingDown = false;
 
-type Enqueue = (task: () => Promise<void>) => void;
-
-/**
- * Everything of one connection runs strictly one after the other. Otherwise an edit could
- * overtake the FILE_OPEN before it, and messages sent while connecting would get lost.
- */
-function handleSocket(ws: WebSocket, onOpen: (enqueue: Enqueue) => Promise<void>, onMessage: (data: Buffer) => Promise<void>): Enqueue {
-  let queue: Promise<void> = Promise.resolve();
-  const enqueue: Enqueue = (task) => {
-    queue = queue.then(task).catch((err: any) => {
-      console.error("[Server] Error while handling a connection:", err);
-    });
-  };
-  alive.add(ws);
-  ws.on("pong", () => alive.add(ws));
-  ws.on("error", (err) => console.warn("[Server] Socket error:", err.message)); // "close" follows
-  enqueue(() => onOpen(enqueue));
-  // Not confirmed anymore while shutting down, so the client sends it again after reconnecting.
-  ws.on("message", (data) => enqueue(async () => {
-    if(!isShuttingDown) await onMessage(data as Buffer);
-  }));
-  return enqueue;
+function acceptLive(ws: WebSocket, address: string): void {
+  let user: ConnectedUser | null = null;
+  handleSocket(ws, {
+    onHello: async (hello, enqueue) => {
+      user = await onLiveHello(ws, address, hello, enqueue);
+      return user !== null;
+    },
+    onMessage: async (data) => {
+      // Not confirmed anymore while shutting down, so the client sends it again after reconnecting.
+      if(user && !user.isRemoved && !isShuttingDown) await onLiveMessage(user, data);
+    },
+    onClose: async () => { if(user) await onDisconnect(user); },
+  });
 }
 
-liveServer.on("connection", (ws, req) => {
-  const enqueue = handleSocket(ws, (enqueueLive) => onConnection(ws, req, enqueueLive), async (data) => {
-    const user = getUserFromWs(ws);
-    if(user) await onLiveMessage(user, data);
-  });
-  ws.on("close", () => enqueue(() => onDisconnect(ws)));
-});
-
-syncServer.on("connection", (ws, req) => {
+function acceptSync(ws: WebSocket): void {
   let user: ConnectedUser | null = null;
-  handleSocket(ws, async () => { user = onSyncConnection(ws, req); }, async (data) => {
-    if(user?.syncWs === ws) await onSyncMessage(user, data);
+  handleSocket(ws, {
+    onHello: async (hello) => {
+      user = onSyncHello(ws, hello);
+      return user !== null;
+    },
+    onMessage: async (data) => {
+      if(user?.syncWs === ws && !user.isRemoved && !isShuttingDown) await onSyncMessage(user, data);
+    },
+    onClose: () => { if(user?.syncWs === ws) user.syncWs = null; },
   });
-  ws.on("close", () => { if(user?.syncWs === ws) user.syncWs = null; });
-});
+}
 
 // Connections that broke without a close message would otherwise stay in the user list.
 setInterval(() => {
   for(const ws of [...liveServer.clients, ...syncServer.clients]) {
-    if(!alive.has(ws)) {
+    if(!alive.has(ws) && !ws.isPaused) { // while paused, the answer is not read
       ws.terminate();
       continue;
     }
@@ -99,19 +121,44 @@ setInterval(() => {
   }
 }, HEARTBEAT_INTERVAL).unref();
 
-async function shutdown(signal: string): Promise<void> {
-  console.log(`[Server] ${signal} - saving open files and shutting down...`);
+/** Saves everything and stops. If that takes too long, for example without a database, it stops anyway. */
+async function shutdown(reason: string, exitCode: number): Promise<void> {
+  if(isShuttingDown) return;
   isShuttingDown = true;
-  liveServer.close();
-  syncServer.close();
+  console.log(`[Server] ${reason} - saving open files and shutting down...`);
+  setTimeout(() => {
+    console.error("[Server] Could not save everything in time");
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT).unref();
   server.close();
-  await saveAll();
-  await disconnectMongo();
-  process.exit(0);
+  try {
+    await saveAll();
+    for(const ws of [...liveServer.clients, ...syncServer.clients]) ws.close(SERVICE_RESTART, "Restarting");
+    await disconnectMongo();
+  } catch (err: any) {
+    console.error("[Server] Error while shutting down:", err.message);
+    exitCode = 1;
+  }
+  process.exit(exitCode);
 }
 
-async function bootstrap(): Promise<void> {
+process.on("SIGTERM", () => shutdown("SIGTERM", 0));
+process.on("SIGINT", () => {
+  if(isShuttingDown) process.exit(1); // Ctrl+C a second time
+  shutdown("SIGINT", 0);
+});
+// The state may be damaged after an unknown error: save, stop, and let the host start us again.
+process.on("uncaughtException", (err) => {
+  console.error("[Server] Unexpected error:", err);
+  shutdown("Unexpected error", 1);
+});
+process.on("unhandledRejection", (err) => {
+  console.error("[Server] Unexpected error in the background:", err);
+});
+
+async function start(): Promise<void> {
   await connectMongo();
+  startCleanup();
   const { host, port } = config.server;
   server.on("error", (err) => {
     console.error("[Server] Could not start:", err.message);
@@ -123,11 +170,9 @@ async function bootstrap(): Promise<void> {
     console.log(`[Server] Live WS endpoint: ${address}/live`);
     console.log(`[Server] Sync WS endpoint: ${address}/sync`);
   });
-  process.once("SIGTERM", () => shutdown("SIGTERM"));
-  process.once("SIGINT", () => shutdown("SIGINT"));
 }
 
-bootstrap().catch((err) => {
-  console.error("[Server] Bootstrap failed:", err.message);
+start().catch((err) => {
+  console.error("[Server] Could not start:", err.message);
   process.exit(1);
 });

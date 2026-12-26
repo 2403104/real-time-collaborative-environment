@@ -27,7 +27,7 @@ type FileMessage =
   | { type: "FILE_MISSING"; openId: string }
   | { type: "FILE_EDIT"; fileId: string; rev: number; op: TextOperation; userId: string }
   | { type: "FILE_ACK"; fileId: string; id: string; rev: number }
-  | { type: "FILE_REOPEN"; fileId: string }
+  | { type: "FILE_REOPEN"; fileId: string; id: string }
   | { type: "CURSOR"; fileId: string; userId: string; ranges: CursorRange[] }
   | { type: "CURSOR_REQUEST"; fileId: string };
 
@@ -53,6 +53,8 @@ interface TrackedFile {
   /** Update that is being written into the document right now. */
   applying: { expectedText: string; commit: () => void; done: boolean } | null;
   wasDirty: boolean;
+  /** How often the server has refused our edits without accepting one in between. */
+  refusals: number;
   /** Content of the file on disk, as far as it is contained in the document; null if unknown. */
   diskText: string | null;
   /** VS Code is writing the file. */
@@ -68,6 +70,7 @@ interface TrackedFile {
 }
 
 const MAX_APPLY_ATTEMPTS = 100;
+const MAX_REFUSALS = 3;
 const RETRY_DELAY = 20;       // ms
 const CURSOR_DELAY = 50;      // ms
 const RELOAD_TIME = 1500;     // ms VS Code gets to load a changed file itself
@@ -221,6 +224,7 @@ function trackDocument(document: vscode.TextDocument): void {
     isProcessing: false,
     applying: null,
     wasDirty: document.isDirty,
+    refusals: 0,
     diskText,
     isSaving: false,
     isClosing: false,
@@ -301,6 +305,12 @@ function handleDocumentChange(event: vscode.TextDocumentChangeEvent): void {
 
   const newText = normalizeEol(document.getText());
   if(newText === sync.text) return; // e.g. only the line endings or the dirty flag changed
+
+  if(newText.length > MAX_FILE_LENGTH) {
+    stopTracking(file);
+    vscode.window.showWarningMessage(`Sync: ${file.path} is larger than ${MAX_FILE_LENGTH / 1024 / 1024} MB now and is not synced anymore.`);
+    return;
+  }
 
   const isLoaded = wasLoadedFromDisk(event, newText);
   if(isLoaded) file.diskText = newText;
@@ -571,7 +581,14 @@ async function processTask(file: TrackedFile, task: Task): Promise<void> {
       });
       return;
     case "FILE_REOPEN":
-      requestSync(file);
+      if(++file.refusals < MAX_REFUSALS) {
+        requestSync(file); // usually we were only out of step
+        return;
+      }
+      // Would go on forever. Continue with what everybody else has.
+      file.refusals = 0;
+      mirror.backUpText(file.path, sync.text);
+      restart(file);
       return;
     case "FILE_MISSING":
       handleMissing(file);
@@ -588,6 +605,7 @@ async function processTask(file: TrackedFile, task: Task): Promise<void> {
   if(!sync.synced) return; // already contained in the FILE_SYNC we are waiting for
   switch(task.type) {
     case "FILE_ACK":
+      file.refusals = 0;
       sync.acknowledge(task.id, task.rev);
       return;
     case "FILE_EDIT": {
@@ -645,11 +663,15 @@ async function updateDocument(file: TrackedFile, prepare: () => PendingUpdate | 
     await new Promise((resolve) => setTimeout(resolve, isMoving(file) ? RETRY_DELAY * 10 : RETRY_DELAY));
   }
   // Read-only, for example. Stop here instead of trying forever.
+  stopTracking(file);
+  vscode.window.showErrorMessage(`Sync: Could not update ${file.path}. Close and open the file again to continue.`);
+  return null;
+}
+
+function stopTracking(file: TrackedFile): void {
   files.delete(file.path);
   updateContext();
   send({ type: "FILE_CLOSE", fileId: file.fileId, path: file.path });
-  vscode.window.showErrorMessage(`Sync: Could not update ${file.path}. Close and open the file again to continue.`);
-  return null;
 }
 
 /** Gives up local state and takes over the content of the server. */

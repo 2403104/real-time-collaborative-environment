@@ -1,4 +1,5 @@
 import { ConnectedUser, sendError } from "../session/sessionManager";
+import { handleChangeKey, handleClaimOwner, handleDeleteSession, handleRemoveUser } from "./ownerMessages";
 import { handleCursor, handleFileClose, handleFileEdit, handleFileOpen } from "./fileMessages";
 
 type Handler = (user: ConnectedUser, message: any) => Promise<void> | void;
@@ -8,6 +9,10 @@ const handlers = new Map<unknown, Handler>(Object.entries({
   FILE_CLOSE: handleFileClose,
   FILE_EDIT: handleFileEdit,
   CURSOR: handleCursor,
+  CLAIM_OWNER: handleClaimOwner,
+  CHANGE_KEY: handleChangeKey,
+  REMOVE_USER: handleRemoveUser,
+  DELETE_SESSION: handleDeleteSession,
 }));
 
 export async function onLiveMessage(user: ConnectedUser, data: Buffer): Promise<void> {
@@ -23,10 +28,5 @@ export async function onLiveMessage(user: ConnectedUser, data: Buffer): Promise<
     sendError(user.ws, "UNKNOWN_TYPE", "The server does not know this message. Update the server and the extension.");
     return;
   }
-  try {
-    await handler(user, message);
-  } catch (err: any) {
-    console.error(`[Server] Could not process ${message.type} from ${user.username}:`, err);
-    sendError(user.ws, "SERVER_ERROR", `The server could not process ${message.type}`);
-  }
+  await handler(user, message); // errors close the connection, see handleSocket()
 }

@@ -1,15 +1,44 @@
 {
   "name": "sync-extension",
   "displayName": "SyncStream Collab",
-  "description": "Real-time collaborative editing extension",
+  "description": "Edit a whole project together in VS Code, in real time: live cursors, your own undo, and changes from the terminal are synced too.",
   "publisher": "ankit",
-  "version": "0.3.1",
+  "version": "1.0.0",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#312E81",
+    "theme": "dark"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "collaboration",
+    "real-time",
+    "pair programming",
+    "live share",
+    "collaborative editing"
+  ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/2403104/real-time-collaborative-environment"
+    "url": "https://github.com/2403104/real-time-collaborative-environment",
+    "directory": "extension"
+  },
+  "homepage": "https://github.com/2403104/real-time-collaborative-environment#readme",
+  "bugs": {
+    "url": "https://github.com/2403104/real-time-collaborative-environment/issues"
   },
   "engines": { "vscode": "^1.85.0" },
-  "activationEvents": ["onStartupFinished"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Files from other people are written to the folder."
+    },
+    "virtualWorkspaces": false
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
@@ -18,6 +47,9 @@
       { "command": "sync.leaveSession", "title": "Leave Session", "category": "Sync" },
       { "command": "sync.copySessionKey", "title": "Copy Session Key", "category": "Sync" },
       { "command": "sync.showPeople", "title": "Show People", "category": "Sync" },
+      { "command": "sync.changeSessionKey", "title": "Change Session Key", "category": "Sync", "enablement": "sync.isOwner" },
+      { "command": "sync.removePerson", "title": "Remove Person", "category": "Sync", "enablement": "sync.isOwner" },
+      { "command": "sync.deleteSession", "title": "Delete Session for Everybody", "category": "Sync", "enablement": "sync.isOwner" },
       { "command": "sync.undo", "title": "Undo My Last Edit", "category": "Sync", "enablement": "sync.isShared" },
       { "command": "sync.redo", "title": "Redo My Last Edit", "category": "Sync", "enablement": "sync.isShared" }
     ],

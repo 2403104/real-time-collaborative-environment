@@ -1,0 +1,49 @@
+# Everything for a public server: sync server, database, and Caddy, which gets the certificate for wss://.
+# Usage: see DEPLOYMENT.md
+services:
+  server:
+    build: ./server
+    restart: unless-stopped
+    stop_grace_period: 30s # saves open files before stopping
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      MONGO_URI: mongodb://mongo:27017/syncdb
+      TRUST_PROXY: 1
+      SESSION_DAYS: ${SESSION_DAYS:-90}
+      MAX_USERS_PER_SESSION: ${MAX_USERS_PER_SESSION:-50}
+      MAX_MB_PER_SESSION: ${MAX_MB_PER_SESSION:-100}
+    logging: &logging
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  # Reachable only from the other containers, so it has no password.
+  mongo:
+    image: mongo:8
+    restart: unless-stopped
+    command: ["--wiredTigerCacheSizeGB", "0.5"]
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [server]
+    ports:
+      - "80:80"
+      - "443:443"
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in .env} --to server:8080
+    volumes:
+      - caddy-data:/data
+    logging: *logging
+
+volumes:
+  mongo-data:
+  caddy-data:

@@ -18,28 +18,34 @@ export interface ConnectedUser {
   /** What other users see. */
   userId: string;
   username: string;
-  sessionKey: string;
+  /** Identifies the session. Its key is only needed to join, and can be changed. */
   workspaceId: string;
+  /** Started the session, see ownerMessages.ts. */
+  isOwner: boolean;
+  /** Was removed from the session: whatever still arrives is ignored. */
+  isRemoved: boolean;
 }
 
-const sessions = new Map<string, Map<string, ConnectedUser>>(); // sessionKey -> clientId -> user
-const usersBySocket = new Map<WebSocket, ConnectedUser>();
+const sessions = new Map<string, Map<string, ConnectedUser>>(); // workspaceId -> clientId -> user
+
+/** More than this waiting for one client means that it does not keep up. */
+const MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
 
 export function publicId(clientId: string): string {
   return crypto.createHash("sha256").update(clientId).digest("hex").slice(0, 16);
 }
 
 /** Two people may have the same name: the second one becomes "name (2)". */
-function uniqueName(sessionKey: string, clientId: string, name: string): string {
+function uniqueName(workspaceId: string, clientId: string, name: string): string {
   const taken = new Set(
-    getSessionUsers(sessionKey).filter((user) => user.clientId !== clientId).map((user) => user.username)
+    getSessionUsers(workspaceId).filter((user) => user.clientId !== clientId).map((user) => user.username)
   );
   let result = name;
   for(let n = 2; taken.has(result); n++) result = `${name} (${n})`;
   return result;
 }
 
-type NewUser = Omit<ConnectedUser, "userId" | "syncWs" | "treeDone" | "waitingOpens">;
+type NewUser = Omit<ConnectedUser, "userId" | "syncWs" | "treeDone" | "waitingOpens" | "isRemoved">;
 
 export function addUser(user: NewUser): ConnectedUser {
   const connected: ConnectedUser = {
@@ -47,49 +53,60 @@ export function addUser(user: NewUser): ConnectedUser {
     syncWs: null,
     treeDone: 0,
     waitingOpens: [],
+    isRemoved: false,
     userId: publicId(user.clientId),
-    username: uniqueName(user.sessionKey, user.clientId, user.username),
+    username: uniqueName(user.workspaceId, user.clientId, user.username),
   };
-  let session = sessions.get(user.sessionKey);
-  if(!session) sessions.set(user.sessionKey, session = new Map());
+  let session = sessions.get(user.workspaceId);
+  if(!session) sessions.set(user.workspaceId, session = new Map());
   // A reconnect can arrive before the old connection is noticed to be dead.
   const previous = session.get(user.clientId);
   if(previous) {
-    usersBySocket.delete(previous.ws);
+    previous.isRemoved = true;
     previous.ws.terminate();
     previous.syncWs?.terminate();
   }
   session.set(user.clientId, connected);
-  usersBySocket.set(user.ws, connected);
   return connected;
 }
 
 export function removeUser(user: ConnectedUser): void {
-  usersBySocket.delete(user.ws);
   user.syncWs?.close(1000);
   user.syncWs = null;
-  const session = sessions.get(user.sessionKey);
+  const session = sessions.get(user.workspaceId);
   if(session?.get(user.clientId) !== user) return;
   session.delete(user.clientId);
-  if(session.size === 0) sessions.delete(user.sessionKey);
+  if(session.size === 0) sessions.delete(user.workspaceId);
 }
 
-export function getUserFromWs(ws: WebSocket): ConnectedUser | null {
-  return usersBySocket.get(ws) ?? null;
+/** False after leaving, and after reconnecting with a new connection. */
+export function isConnected(user: ConnectedUser): boolean {
+  return sessions.get(user.workspaceId)?.get(user.clientId) === user;
 }
 
-export function getUser(sessionKey: string, clientId: string): ConnectedUser | null {
-  return sessions.get(sessionKey)?.get(clientId) ?? null;
+export function getActiveSessions(): string[] {
+  return [...sessions.keys()];
 }
 
-export function getSessionUsers(sessionKey: string): ConnectedUser[] {
-  return Array.from(sessions.get(sessionKey)?.values() ?? []);
+export function getUser(workspaceId: string, clientId: string): ConnectedUser | null {
+  return sessions.get(workspaceId)?.get(clientId) ?? null;
+}
+
+export function getSessionUsers(workspaceId: string): ConnectedUser[] {
+  return Array.from(sessions.get(workspaceId)?.values() ?? []);
 }
 
 // -- SENDING --
 
 export function send(ws: WebSocket, message: LiveMessage | SyncMessage): void {
-  if(ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+  sendData(ws, JSON.stringify(message));
+}
+
+/** A client that does not keep up is disconnected before it fills the memory; it then connects again. */
+function sendData(ws: WebSocket, data: string): void {
+  if(ws.readyState !== WebSocket.OPEN) return;
+  if(ws.bufferedAmount > MAX_BUFFERED_BYTES) ws.terminate();
+  else ws.send(data);
 }
 
 /** Sends on /sync. Resolves once the data has left, so that large transfers do not pile up in memory. */
@@ -105,7 +122,7 @@ export function sendSync(user: ConnectedUser, message: SyncMessage): Promise<voi
 export function broadcastSync(users: Iterable<ConnectedUser>, message: SyncMessage, except?: ConnectedUser): void {
   const data = JSON.stringify(message);
   for(const user of users) {
-    if(user !== except && user.syncWs?.readyState === WebSocket.OPEN) user.syncWs.send(data);
+    if(user !== except && user.syncWs) sendData(user.syncWs, data);
   }
 }
 
@@ -126,6 +143,6 @@ export function sendError(ws: WebSocket, code: string, message: string): void {
 export function broadcast(users: Iterable<ConnectedUser>, message: LiveMessage, except?: ConnectedUser): void {
   const data = JSON.stringify(message); // once for all receivers
   for(const user of users) {
-    if(user !== except && user.ws.readyState === WebSocket.OPEN) user.ws.send(data);
+    if(user !== except) sendData(user.ws, data);
   }
 }

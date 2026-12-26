@@ -6,7 +6,9 @@ import * as vscode from "vscode";
 import { session } from "../session";
 import { apply, diff, transform } from "../ot/textOperation";
 import { isInside, parentPath } from "../utils/sharedPaths";
-import { getWorkspaceRoot, hashText, isOpen, readTextFile, toAbsolutePath } from "../utils/workspace";
+import {
+  getWorkspaceRoot, hashText, isOpen, isPossibleHere, isTakenByOtherCase, readTextFile, toAbsolutePath,
+} from "../utils/workspace";
 import { ChangeResult, sendChange } from "./outbox";
 
 const STORAGE_KEY = "sync.sharedFiles";
@@ -49,14 +51,26 @@ export function initMirror(context: vscode.ExtensionContext): void {
   storage = context.workspaceState;
 }
 
-/** Whether this folder has already been part of the session. */
-export function isKnownSession(sessionKey: string): boolean {
-  return storage?.get<{ sessionKey: string }>(STORAGE_KEY)?.sessionKey === sessionKey;
+interface StoredFiles {
+  sessionId: string;
+  sessionKey: string;
+  files: Record<string, string>; // hashes by path
 }
 
-export function loadShared(sessionKey: string, complete: boolean): void {
-  const stored = storage?.get<{ sessionKey: string; files: Record<string, string> }>(STORAGE_KEY);
-  shared = new Map(stored?.sessionKey === sessionKey ? Object.entries(stored.files) : []);
+/** Whether this folder has already been part of the session. */
+export function isKnownSession({ id, key }: { id?: string; key?: string }): boolean {
+  const stored = getStored();
+  if(!stored) return false;
+  // Versions before 1.0 have only stored the key.
+  return id && stored.sessionId ? stored.sessionId === id : stored.sessionKey === key;
+}
+
+function getStored(): StoredFiles | undefined {
+  return storage?.get<StoredFiles>(STORAGE_KEY);
+}
+
+export function loadShared(complete: boolean): void {
+  shared = new Map(complete && isKnownSession(session) ? Object.entries(getStored()!.files) : []);
   versions = new Map();
   folders = new Set();
   tracked.clear();
@@ -79,8 +93,8 @@ export function noteVersion(sharedPath: string, version: number): void {
   versions.set(sharedPath, Math.max(version, versions.get(sharedPath) ?? 0));
 }
 
-function store(): void {
-  if(storeTimer || !session.key || !isComplete) return;
+export function store(): void {
+  if(storeTimer || !session.id || !isComplete) return;
   storeTimer = setTimeout(storeNow, 1000);
 }
 
@@ -89,12 +103,13 @@ export function storeNow(): void {
   if(!storeTimer) return;
   clearTimeout(storeTimer);
   storeTimer = null;
-  if(!session.key) return;
+  if(!session.id) return;
   const files = Object.fromEntries(shared);
   // If the window is closed now, we never learn whether the server got these. Sending them again
   // could apply a change twice, so then our version becomes a backup instead.
   for(const { path: sharedPath } of updates) delete files[sharedPath];
-  storage?.update(STORAGE_KEY, { sessionKey: session.key, files });
+  const stored: StoredFiles = { sessionId: session.id, sessionKey: session.key, files };
+  storage?.update(STORAGE_KEY, stored);
 }
 
 export function markShared(sharedPath: string, content: string): void {
@@ -188,7 +203,7 @@ export function isUpdating(sharedPath: string): boolean {
 export async function sendUpdate(sharedPath: string, content: string): Promise<void> {
   const baseHash = shared.get(sharedPath);
   if(baseHash === undefined || isUpdating(sharedPath)) return;
-  const sessionKey = session.key;
+  const sessionId = session.id;
   const update: Update = track({ path: sharedPath, sent: content, received: null });
   updates.add(update);
   store();
@@ -196,7 +211,7 @@ export async function sendUpdate(sharedPath: string, content: string): Promise<v
   const result = await sendChange({ type: "UPDATE", path: sharedPath, baseHash, content });
   updates.delete(update);
   untrack(update);
-  if(session.key !== sessionKey) return;
+  if(session.id !== sessionId) return;
   if(update.path) finishUpdate(update, result);
   else if(result.isMissing) restore(sharedPath, content);
 }
@@ -235,6 +250,27 @@ function finishUpdate({ path: sharedPath, sent, received }: Update, { ok, isSame
   markShared(sharedPath, received);
 }
 
+const reported = new Set<string>();
+
+/** Whether the path leads to something else on this computer, see isTakenByOtherCase(). */
+export function isOtherFile(sharedPath: string): boolean {
+  for(let part = sharedPath; part; part = parentPath(part)) if(!isKnown(part) && isTakenByOtherCase(part)) return true;
+  return false;
+}
+
+/** Whether this computer cannot have the path. The others keep it; here it is left out. */
+export function isImpossible(sharedPath: string): boolean {
+  const isTaken = isOtherFile(sharedPath);
+  if(!isTaken && isPossibleHere(sharedPath)) return false;
+  if(!reported.has(sharedPath)) {
+    reported.add(sharedPath);
+    vscode.window.showWarningMessage(isTaken
+      ? `Sync: ${sharedPath} is left out here, because a name that differs only in upper and lower case exists already.`
+      : `Sync: ${sharedPath} is left out here, because Windows does not allow this name.`);
+  }
+  return true;
+}
+
 /**
  * Writes content from the server to disk, unless the file is open: then the editor takes care
  * of it. If the file was changed here as well, that change is sent to the server to be merged.
@@ -242,6 +278,7 @@ function finishUpdate({ path: sharedPath, sent, received }: Update, { ok, isSame
 export function writeFile(sharedPath: string, content: string, version: number): void {
   if(version < (versions.get(sharedPath) ?? 0)) return; // we have something newer
   noteVersion(sharedPath, version);
+  if(isImpossible(sharedPath)) return;
   const absolutePath = toAbsolutePath(sharedPath);
   if(!absolutePath) return;
   const update = getUpdate(sharedPath);
@@ -273,6 +310,7 @@ export function writeFile(sharedPath: string, content: string, version: number):
 }
 
 export function createFolder(sharedPath: string): void {
+  if(isImpossible(sharedPath)) return;
   const absolutePath = toAbsolutePath(sharedPath);
   if(!absolutePath) return;
   fs.mkdirSync(absolutePath, { recursive: true });

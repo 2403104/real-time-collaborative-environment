@@ -6,6 +6,7 @@ import {
 } from "../session/openFiles";
 import { broadcast, broadcastSync, ConnectedUser, getSessionUsers, nextVersion, send, sendError, sendSync } from "../session/sessionManager";
 import { isSharedPath, MAX_FILE_LENGTH } from "../utils/paths";
+import { checkSpace } from "./treeMessages";
 
 /**
  * Answers with FILE_SYNC, the content all further edits refer to. Clients leave out `content` if
@@ -28,13 +29,16 @@ export async function handleFileOpen(user: ConnectedUser, message: any): Promise
   if(!node && typeof content === "string" && content.length <= MAX_FILE_LENGTH) {
     // Not known yet, for example created outside of VS Code.
     await withTreeLock(user.workspaceId, async () => {
+      const file = { path, content: normalizeEol(content) };
+      if(await getNode(user.workspaceId, path) || !await checkSpace(user, [file], 0)) return;
       const version = nextVersion();
-      const { files, folders } = await createNodes(user.workspaceId, [{ path, content: normalizeEol(content) }], []);
+      const { files, folders } = await createNodes(user.workspaceId, [file], []);
       if(files.length === 0) return;
       const message = { type: "CREATED" as const, files: files.map((file) => ({ ...file, version })), folders };
-      broadcastSync(getSessionUsers(user.sessionKey), message, user);
+      broadcastSync(getSessionUsers(user.workspaceId), message, user);
     });
     node = await getNode(user.workspaceId, path);
+    if(!node) return; // no space, or inside of something that is a file
   }
   if(!node && content === undefined) {
     send(user.ws, { type: "FILE_MISSING", openId });
@@ -69,7 +73,7 @@ export async function handleFileClose(user: ConnectedUser, message: any): Promis
   user.waitingOpens = user.waitingOpens.filter((waiting) => waiting.path !== message.path);
   const file = getFileOf(user, message.fileId)
     // Closed before FILE_SYNC arrived: the client does not know the fileId yet.
-    ?? getFileOf(user, getSessionFiles(user.sessionKey).find((open) => open.path === message.path)?.fileId);
+    ?? getFileOf(user, getSessionFiles(user.workspaceId).find((open) => open.path === message.path)?.fileId);
   if(!file) return;
   // From now on the file on disk of this user follows the session again. `hash` is what it has.
   const content = takeSnapshot(file);
@@ -86,7 +90,7 @@ export function handleFileEdit(user: ConnectedUser, message: any): void {
   if(!file || !applied) {
     // The client is out of step with the server: it has to load the file again.
     console.warn(`[Files] Rejected an edit by ${user.username}, asking to reopen the file`);
-    if(typeof fileId === "string") send(user.ws, { type: "FILE_REOPEN", fileId });
+    if(typeof fileId === "string") send(user.ws, { type: "FILE_REOPEN", fileId, id: typeof id === "string" ? id : "" });
     return;
   }
   // No await between applying and sending: everybody has to receive edits in revision order.

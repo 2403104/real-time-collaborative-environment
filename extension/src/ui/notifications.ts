@@ -94,7 +94,7 @@ export function showRetry(title: string, attempt: string, delay: number): void {
   clearInterval(retry.timer);
   const end = Date.now() + delay;
   const report = () => {
-    const seconds = Math.ceil((end - Date.now()) / 1000);
+    const seconds = Math.round((end - Date.now()) / 1000); // timers are not exact
     if(seconds <= 0) clearInterval(retry.timer);
     retry.progress.report(seconds > 0 ? `Retry ${attempt} in ${seconds} s` : `Retry ${attempt}: connecting...`);
   };

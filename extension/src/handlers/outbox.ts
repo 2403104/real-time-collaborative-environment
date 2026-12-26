@@ -19,6 +19,8 @@ export interface ChangeResult {
   isSame?: boolean;
   /** For UPDATE: somebody else has deleted or renamed the file at the same time. */
   isMissing?: boolean;
+  /** The session is full. Trying again does not help. */
+  isRefused?: boolean;
 }
 
 interface Entry {
@@ -48,7 +50,7 @@ export function confirmChange(seq: number, result: ChangeResult): void {
   const entry = entries.find((other) => other.seq === seq);
   entries = entries.filter((other) => other !== entry);
   entry?.resolve(result);
-  if(entry && !result.ok) requestCheck(); // somebody else was faster
+  if(entry && !result.ok && !result.isRefused) requestCheck(); // somebody else was faster
 }
 
 export function isOutboxEmpty(): boolean {

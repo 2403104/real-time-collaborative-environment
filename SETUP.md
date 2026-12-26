@@ -1,5 +1,7 @@
 # Setup
 
+How to build and run everything on your own computer. For a server on the internet, see [DEPLOYMENT.md](DEPLOYMENT.md).
+
 You need:
 
 - Node.js 20.19 or newer
@@ -19,11 +21,10 @@ Run `npm run build:engine` again after every change in `server/cpp-engine/src`.
 
 ## 2. Configure it
 
-Create the file `server/.env`:
+Copy the example and enter the address of your database as `MONGO_URI`:
 
-```
-PORT=8080
-MONGO_URI=mongodb+srv://<user>:<password>@<your-cluster>/syncdb?retryWrites=true&w=majority
+```bash
+cp .env.example .env
 ```
 
 **Never put the real password in a file that is committed.** Git ignores `.env`.
@@ -51,7 +52,7 @@ If MongoDB cannot connect, check in Atlas under **Network Access** that your IP 
 cd extension
 npm install
 npm run package
-code --install-extension sync-extension-0.3.1.vsix --force
+code --install-extension sync-extension-1.0.0.vsix --force
 ```
 
 Then run **Developer: Reload Window** (`Ctrl+Shift+P`) in every open VS Code window.
@@ -70,14 +71,7 @@ Every window is a user of its own, so you can open as many as you like.
 
 **In the same network:** find the IP address of the computer with the server (`hostname -I` on Linux) and allow port 8080 in its firewall. On the other computers, set `sync.serverUrl` in the VS Code settings to `ws://<ip address>:8080`.
 
-**Over the internet:** use an encrypted connection, because the session key and all files go through it. Either put the server behind a reverse proxy with HTTPS (Caddy, nginx) or a hosting service that offers it, or give the server a certificate in `server/.env`:
-
-```
-TLS_CERT=/path/to/fullchain.pem
-TLS_KEY=/path/to/privkey.pem
-```
-
-Then set `sync.serverUrl` to `wss://<your domain>`, with `:<port>` if it is not 443.
+**Over the internet:** see [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Updating
 

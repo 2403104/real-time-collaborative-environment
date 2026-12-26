@@ -4,13 +4,17 @@ import { registerEditHandlers } from "./handlers/editHandler";
 import { initMirror, isKnownSession } from "./handlers/mirror";
 import { registerTreeHandlers } from "./handlers/treeHandler";
 import { readSavedKey, session } from "./session";
-import { createSession, disconnect, joinSession } from "./socket/connection";
-import { registerPeople } from "./ui/people";
+import { createSession, disconnect, joinSession, registerConnection, setRejoin, shouldRejoin } from "./socket/connection";
+import { registerOwner } from "./socket/owner";
+import { registerPeople, showConnectionState } from "./ui/people";
 import { getWorkspaceRoot, listShared } from "./utils/workspace";
 
 export function activate(context: vscode.ExtensionContext): void {
   initMirror(context);
+  registerConnection(context);
+  registerOwner(context);
   registerPeople(context);
+  showConnectionState("offline");
   registerTreeHandlers(context);
   registerEditHandlers(context);
   registerDiskSync(context);
@@ -20,6 +24,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("sync.leaveSession", leaveSession),
     vscode.commands.registerCommand("sync.copySessionKey", copySessionKey)
   );
+  // The window was reloaded or closed during a session.
+  if(shouldRejoin() && getWorkspaceRoot() && isKnownSession({ key: readSavedKey() })) joinSession(readSavedKey());
 }
 
 export function deactivate(): void {
@@ -49,7 +55,7 @@ async function askAndJoin(): Promise<void> {
     vscode.window.showWarningMessage("Sync: No session key entered.");
     return;
   }
-  if(!isKnownSession(sessionKey) && !await confirmReplacing()) return;
+  if(!isKnownSession({ key: sessionKey }) && !await confirmReplacing()) return;
   joinSession(sessionKey);
 }
 
@@ -74,6 +80,7 @@ function leaveSession(): void {
     return;
   }
   disconnect();
+  setRejoin(false);
   vscode.window.showInformationMessage("Sync: You left the session and are disconnected from the server.");
 }
 

@@ -2,18 +2,23 @@ import { computeHash, getFileContent, NodeInfo, saveFileContent, withTreeLock } 
 import engine from "../engine";
 import { TextOperation, baseLength, diff, isValidOperation, normalizeEol, toEdits, transform, transformOffset } from "../ot/textOperation";
 import { CursorRange } from "../protocol";
-import { isInside } from "../utils/paths";
+import { isInside, MAX_FILE_LENGTH } from "../utils/paths";
 import { updatePresence } from "./presence";
 import { broadcast, broadcastSync, ConnectedUser, getSessionUsers, getUser, nextVersion } from "./sessionManager";
 
 const SAVE_DELAY = 3000;        // ms after the last edit
+const MAX_SAVE_DELAY = 5000;    // ms; also while somebody types without a pause
 const EDITING_TIMEOUT = 3000;   // ms after the last edit
 const MAX_SNAPSHOTS = 8;
 const MAX_HISTORY = 2000;       // edits kept so that edits based on an older revision can be merged
+const MAX_HISTORY_LENGTH = 4_000_000; // characters in these edits
+// The piece table only grows. After this many edits or characters it is built again.
+const MAX_ENGINE_EDITS = 20_000;
+const MAX_ENGINE_LENGTH = 8_000_000;
 
 /** A file that at least one user has open. Its text lives in the C++ engine. */
 export interface OpenFile {
-  sessionKey: string;
+  workspaceId: string;
   fileId: string;
   path: string;
   viewers: Set<string>;                   // clientIds
@@ -21,37 +26,42 @@ export interface OpenFile {
   rev: number;
   length: number;
   history: TextOperation[];               // the last one produced `rev`
+  historyLength: number;                  // characters
+  engineEdits: number;                    // since the piece table was built
+  engineLength: number;
   /** Contents that users may have on disk, newest last. Changes made there refer to one of them. */
   snapshots: { rev: number; hash: string; content: string }[];
   isDirty: boolean;
+  dirtySince: number;                     // time, while isDirty
   saveTimer: NodeJS.Timeout | null;
   saving: Promise<void>;                  // saves of one file run one after the other
 }
 
 const files = new Map<string, OpenFile>(); // by fileId
+const sessionFiles = new Map<string, Set<OpenFile>>(); // by workspaceId
 
 // Last applied edit per file and client. Kept after closing, so that a client that lost its
 // connection can find out whether its last edit arrived.
 const lastEditIds = new Map<string, string>();
 const MAX_LAST_EDIT_IDS = 100_000;
 
-export function getSessionFiles(sessionKey: string): OpenFile[] {
-  return Array.from(files.values()).filter((file) => file.sessionKey === sessionKey);
+export function getSessionFiles(workspaceId: string): OpenFile[] {
+  return [...sessionFiles.get(workspaceId) ?? []];
 }
 
 /** The file, if this user has it open. */
 export function getFileOf(user: ConnectedUser, fileId: unknown): OpenFile | null {
   const file = typeof fileId === "string" ? files.get(fileId) : undefined;
-  return file && file.sessionKey === user.sessionKey && file.viewers.has(user.clientId) ? file : null;
+  return file && file.workspaceId === user.workspaceId && file.viewers.has(user.clientId) ? file : null;
 }
 
 export function getViewers(file: OpenFile): ConnectedUser[] {
-  return Array.from(file.viewers, (clientId) => getUser(file.sessionKey, clientId))
+  return Array.from(file.viewers, (clientId) => getUser(file.workspaceId, clientId))
     .filter((user): user is ConnectedUser => user !== null);
 }
 
 export function getText(file: OpenFile): string {
-  return engine.getBuffer(file.sessionKey, file.fileId);
+  return engine.getBuffer(file.workspaceId, file.fileId);
 }
 
 export function getLastEditId(file: OpenFile, user: ConnectedUser): string | null {
@@ -63,7 +73,7 @@ export function getLastEditId(file: OpenFile, user: ConnectedUser): string | nul
 export async function openFile(user: ConnectedUser, node: NodeInfo): Promise<OpenFile> {
   const file = await loadFile(user, node);
   file.viewers.add(user.clientId);
-  updatePresence(user.sessionKey);
+  updatePresence(user.workspaceId);
   return file;
 }
 
@@ -75,9 +85,9 @@ async function loadFile(user: ConnectedUser, node: NodeInfo): Promise<OpenFile> 
     const content = normalizeEol(stored ?? "");
     file = files.get(node.id); // another user may have opened it while we were loading
     if(!file) {
-      engine.openFile(user.sessionKey, node.id, node.path, content);
+      engine.openFile(user.workspaceId, node.id, node.path, content);
       file = {
-        sessionKey: user.sessionKey,
+        workspaceId: user.workspaceId,
         fileId: node.id,
         path: node.path,
         viewers: new Set(),
@@ -85,12 +95,18 @@ async function loadFile(user: ConnectedUser, node: NodeInfo): Promise<OpenFile> 
         rev: 0,
         length: content.length,
         history: [],
+        historyLength: 0,
+        engineEdits: 0,
+        engineLength: content.length,
         snapshots: [],
         isDirty: false,
+        dirtySince: 0,
         saveTimer: null,
         saving: Promise.resolve(),
       };
       files.set(node.id, file);
+      const all = sessionFiles.get(user.workspaceId) ?? new Set();
+      sessionFiles.set(user.workspaceId, all.add(file));
       takeSnapshot(file);
     }
   }
@@ -101,7 +117,7 @@ export async function closeFile(user: ConnectedUser, file: OpenFile): Promise<vo
   file.viewers.delete(user.clientId);
   stopEditing(file, user.clientId);
   broadcast(getViewers(file), { type: "CURSOR", fileId: file.fileId, userId: user.userId, ranges: [] });
-  updatePresence(user.sessionKey);
+  updatePresence(user.workspaceId);
   await releaseIfUnused(file);
 }
 
@@ -118,22 +134,24 @@ function discard(file: OpenFile): void {
   if(file.saveTimer) clearTimeout(file.saveTimer);
   file.editors.forEach((timer) => clearTimeout(timer));
   files.delete(file.fileId);
-  engine.closeFile(file.sessionKey, file.fileId);
+  const all = sessionFiles.get(file.workspaceId);
+  if(all?.delete(file) && all.size === 0) sessionFiles.delete(file.workspaceId);
+  engine.closeFile(file.workspaceId, file.fileId);
 }
 
-/** The path was deleted: forget the open files in it without saving them. */
-export function discardFilesIn(sessionKey: string, path: string): void {
-  for(const file of getSessionFiles(sessionKey)) {
-    if(isInside(file.path, path)) discard(file);
+/** The path was deleted ("" for everything): forget the open files in it without saving them. */
+export function discardFilesIn(workspaceId: string, path: string): void {
+  for(const file of getSessionFiles(workspaceId)) {
+    if(path === "" || isInside(file.path, path)) discard(file);
   }
-  updatePresence(sessionKey);
+  updatePresence(workspaceId);
 }
 
-export function renameFilesIn(sessionKey: string, oldPath: string, newPath: string): void {
-  for(const file of getSessionFiles(sessionKey)) {
+export function renameFilesIn(workspaceId: string, oldPath: string, newPath: string): void {
+  for(const file of getSessionFiles(workspaceId)) {
     if(isInside(file.path, oldPath)) file.path = newPath + file.path.slice(oldPath.length);
   }
-  updatePresence(sessionKey);
+  updatePresence(workspaceId);
 }
 
 // -- EDITING --
@@ -156,23 +174,50 @@ export function applyEdit(
   if(!missed || !isValidOperation(clientOp)) return null;
   if(baseLength(clientOp) !== (missed.length > 0 ? baseLength(missed[0]) : file.length)) return null;
 
+  if(clientOp.some((part) => typeof part === "string" && part.includes("\r"))) return null; // would shift all positions
+
   let op: TextOperation = clientOp;
   for(const other of missed) [op] = transform(op, other);
+  const growth = op.reduce<number>((sum, part) => sum + (typeof part === "string" ? part.length : Math.min(part, 0)), 0);
+  if(growth > 0 && file.length + growth > MAX_FILE_LENGTH) return null;
 
   // Back to front, so that earlier offsets stay valid.
   for(const edit of toEdits(op).reverse()) {
-    if(edit.length > 0) engine.remove(file.sessionKey, file.fileId, edit.offset, edit.length);
-    if(edit.text) engine.insert(file.sessionKey, file.fileId, edit.offset, edit.text);
+    if(edit.length > 0) engine.remove(file.workspaceId, file.fileId, edit.offset, edit.length);
+    if(edit.text) engine.insert(file.workspaceId, file.fileId, edit.offset, edit.text);
     file.length += edit.text.length - edit.length;
+    file.engineEdits++;
+    file.engineLength += edit.text.length;
   }
+  if(file.engineEdits > MAX_ENGINE_EDITS || file.engineLength > MAX_ENGINE_LENGTH) rebuild(file);
 
   file.rev++;
-  file.history.push(op);
-  if(file.history.length > MAX_HISTORY) file.history.splice(0, MAX_HISTORY / 2);
+  remember(file, op);
   rememberEditId(`${file.fileId}:${clientId}`, editId);
+  if(!file.isDirty) file.dirtySince = Date.now();
   file.isDirty = true;
   scheduleSave(file);
   return op;
+}
+
+function getInsertedLength(op: TextOperation): number {
+  return op.reduce<number>((sum, part) => sum + (typeof part === "string" ? part.length : 0), 0);
+}
+
+function remember(file: OpenFile, op: TextOperation): void {
+  file.history.push(op);
+  file.historyLength += getInsertedLength(op);
+  if(file.history.length <= MAX_HISTORY && file.historyLength <= MAX_HISTORY_LENGTH) return;
+  const removed = file.history.splice(0, Math.ceil(file.history.length / 2));
+  for(const old of removed) file.historyLength -= getInsertedLength(old);
+}
+
+function rebuild(file: OpenFile): void {
+  const content = getText(file);
+  engine.closeFile(file.workspaceId, file.fileId);
+  engine.openFile(file.workspaceId, file.fileId, file.path, content);
+  file.engineEdits = 0;
+  file.engineLength = content.length;
 }
 
 /** Returns the text. Has to be called whenever it is sent to somebody who writes it to disk. */
@@ -252,7 +297,7 @@ export function markEditing(file: OpenFile, clientId: string): void {
   const timer = file.editors.get(clientId);
   if(timer) clearTimeout(timer);
   file.editors.set(clientId, setTimeout(() => stopEditing(file, clientId), EDITING_TIMEOUT));
-  if(!timer) updatePresence(file.sessionKey);
+  if(!timer) updatePresence(file.workspaceId);
 }
 
 function stopEditing(file: OpenFile, clientId: string): void {
@@ -260,18 +305,19 @@ function stopEditing(file: OpenFile, clientId: string): void {
   if(!timer) return;
   clearTimeout(timer);
   file.editors.delete(clientId);
-  updatePresence(file.sessionKey);
+  updatePresence(file.workspaceId);
 }
 
 // -- SAVING --
 
 function scheduleSave(file: OpenFile): void {
   if(file.saveTimer) clearTimeout(file.saveTimer);
+  const latest = file.dirtySince + MAX_SAVE_DELAY - Date.now();
   file.saveTimer = setTimeout(async () => {
     file.saveTimer = null;
     await save(file);
     await releaseIfUnused(file); // only if saving failed when the last viewer left
-  }, SAVE_DELAY);
+  }, Math.max(0, Math.min(SAVE_DELAY, latest)));
 }
 
 /** Saves the file if it has unsaved edits. Resolves once no save of it is running anymore. */
@@ -288,13 +334,14 @@ function save(file: OpenFile): Promise<void> {
     } catch (err: any) {
       console.error(`[Files] Could not save ${file.path}, trying again:`, err.message);
       file.isDirty = true;
+      file.dirtySince = Date.now();
       if(!file.saveTimer) scheduleSave(file);
       return;
     }
     // Deleted, or edited again: then the next save sends the content.
     if(files.get(file.fileId) !== file || file.isDirty) return;
     // Everybody else gets the new content on disk.
-    const others = getSessionUsers(file.sessionKey).filter((user) => !file.viewers.has(user.clientId));
+    const others = getSessionUsers(file.workspaceId).filter((user) => !file.viewers.has(user.clientId));
     broadcastSync(others, { type: "FILE_CONTENT", path: file.path, content, version: nextVersion() });
   });
   return file.saving;

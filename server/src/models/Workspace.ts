@@ -4,7 +4,10 @@ import mongoose, { Document, Schema } from "mongoose";
 export interface IWorkspace extends Document {
   sessionKey: string;
   name: string;
-  global_version: number;
+  /** SHA-256 of the secret that proves who started the session. */
+  ownerTokenHash?: string;
+  /** Sessions nobody uses anymore are deleted. */
+  lastUsedAt: Date;
   ownerId: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -23,9 +26,12 @@ const WorkspaceSchema = new Schema<IWorkspace>(
       required: true,
       trim: true,
     },
-    global_version: {
-      type: Number,
-      default: 1,
+    ownerTokenHash: {
+      type: String,
+    },
+    lastUsedAt: {
+      type: Date,
+      default: Date.now,
     },
     ownerId: {
       type: Schema.Types.ObjectId,
@@ -39,5 +45,6 @@ const WorkspaceSchema = new Schema<IWorkspace>(
 );
 
 WorkspaceSchema.index({ ownerId: 1 });
+WorkspaceSchema.index({ lastUsedAt: 1 });
 
 export default mongoose.model<IWorkspace>("Workspace", WorkspaceSchema);

@@ -2,6 +2,7 @@ import crypto from "crypto";
 import mongoose from "mongoose";
 import FSNode from "../models/FSNode";
 import FileContent from "../models/FileContent";
+import Session from "../models/Session";
 import User from "../models/User";
 import Workspace from "../models/Workspace";
 import { isInside, parentPath } from "../utils/paths";
@@ -40,6 +41,7 @@ export async function saveFileContent(nodeId: string, content: string): Promise<
   if(matchedCount === 0 && await FSNode.exists({ _id: nodeId })) {
     await FileContent.updateOne({ nodeId }, update, { upsert: true });
   }
+  await FSNode.updateOne({ _id: nodeId }, { $set: { size: content.length } });
 }
 
 export async function getFileContent(nodeId: string): Promise<string | null> {
@@ -86,9 +88,18 @@ export async function getAllNodes(workspaceId: string): Promise<NodeInfo[]> {
   return nodes.map(toNodeInfo);
 }
 
+/** What a session stores: number of files and folders, and characters. */
+export async function getUsage(workspaceId: string): Promise<{ nodes: number; size: number }> {
+  const [usage] = await FSNode.aggregate([
+    { $match: { workspaceId: new mongoose.Types.ObjectId(workspaceId) } },
+    { $group: { _id: null, nodes: { $sum: 1 }, size: { $sum: "$size" } } },
+  ]);
+  return { nodes: usage?.nodes ?? 0, size: usage?.size ?? 0 };
+}
+
 /**
  * Creates files and folders including missing parent folders. Paths that exist already are
- * left alone. Returns only what was really created.
+ * left alone, and so is anything below a path that is a file. Returns only what was really created.
  */
 export async function createNodes(
   workspaceId: string,
@@ -102,11 +113,27 @@ export async function createNodes(
   }
   if(types.size === 0) return { files: [], folders: [] };
 
+  // Nothing can be inside of a file, neither one that exists nor one that is created right now.
+  const parents = [...types].filter(([, type]) => type === "folder").map(([path]) => path);
+  const blocking = await FSNode.find({ workspaceId, type: "file", path: { $in: parents } }).select("path").lean();
+  for(const { path: file } of blocking) for(const path of [...types.keys()]) if(isInside(path, file)) types.delete(path);
+
   const entries = [...types];
+  const newFiles = files.filter((file) => types.get(file.path) === "file");
+  const ids = new Map(entries.map(([path]) => [path, new mongoose.Types.ObjectId()]));
+  // Contents first: if the server stops in between, no file is left without its content.
+  if(newFiles.length > 0) {
+    await FileContent.insertMany([...new Map(newFiles.map((file) => [file.path, file])).values()].map(({ path, content }) => ({
+      nodeId: ids.get(path),
+      content,
+      hash: computeHash(content),
+    })));
+  }
+  const sizes = new Map(newFiles.map(({ path, content }) => [path, content.length]));
   const operations = entries.map(([path, type]) => ({
     updateOne: {
       filter: { workspaceId: new mongoose.Types.ObjectId(workspaceId), path },
-      update: { $setOnInsert: { type, name: path.slice(path.lastIndexOf("/") + 1) } },
+      update: { $setOnInsert: { _id: ids.get(path), type, name: path.slice(path.lastIndexOf("/") + 1), size: sizes.get(path) ?? 0 } },
       upsert: true,
     },
   }));
@@ -115,21 +142,18 @@ export async function createNodes(
     ({ upsertedIds } = await FSNode.bulkWrite(operations, { ordered: false }));
   } catch (err: any) {
     // Somebody else created one of the paths at the same moment. The others were created.
-    if(err?.code !== 11000 || !err.result) throw err;
+    if(err?.code !== 11000 || !err.result) {
+      await FileContent.deleteMany({ nodeId: { $in: [...ids.values()] } }).catch(() => {});
+      throw err;
+    }
     ({ upsertedIds } = err.result);
   }
 
-  const created = new Map(Object.entries(upsertedIds).map(([index, id]) => [entries[Number(index)][0], id]));
-  const newFiles = files.filter((file) => created.has(file.path));
-  if(newFiles.length > 0) {
-    await FileContent.insertMany(newFiles.map(({ path, content }) => ({
-      nodeId: created.get(path),
-      content,
-      hash: computeHash(content),
-    })));
-  }
+  const created = new Set(Object.keys(upsertedIds).map((index) => entries[Number(index)][0]));
+  const existing = newFiles.filter((file) => !created.has(file.path)).map((file) => ids.get(file.path)!);
+  if(existing.length > 0) await FileContent.deleteMany({ nodeId: { $in: existing } });
   return {
-    files: newFiles,
+    files: newFiles.filter((file) => created.has(file.path)),
     folders: entries.filter(([path, type]) => type === "folder" && created.has(path)).map(([path]) => path),
   };
 }
@@ -169,4 +193,45 @@ export async function findOrCreateUser(machineId: string, username: string) {
 
 export async function getWorkspaceBySessionKey(sessionKey: string) {
   return Workspace.findOne({ sessionKey }).lean();
+}
+
+export async function createWorkspace(name: string, userId: mongoose.Types.ObjectId, ownerToken: string) {
+  const sessionKey = crypto.randomUUID();
+  const workspace = await Workspace.create({ sessionKey, name, ownerId: userId, ownerTokenHash: computeHash(ownerToken) });
+  await Session.create({ sessionKey, workspaceId: workspace._id, totalUsers: [userId] });
+  return workspace;
+}
+
+export async function isOwnerToken(workspaceId: string, token: string): Promise<boolean> {
+  return await Workspace.exists({ _id: workspaceId, ownerTokenHash: computeHash(token) }) !== null;
+}
+
+/** From now on nobody can join with the old key. */
+export async function changeSessionKey(workspaceId: string): Promise<string> {
+  const sessionKey = crypto.randomUUID();
+  const { matchedCount } = await Workspace.updateOne({ _id: workspaceId }, { $set: { sessionKey } });
+  if(matchedCount === 0) throw new Error("the session does not exist anymore");
+  await Session.updateOne({ workspaceId }, { $set: { sessionKey } });
+  return sessionKey;
+}
+
+export async function touchWorkspace(workspaceId: string): Promise<void> {
+  await Workspace.updateOne({ _id: workspaceId }, { $set: { lastUsedAt: new Date() } });
+}
+
+/** Deletes a session with everything in it. The key stops working first. */
+export async function deleteWorkspace(workspaceId: string): Promise<void> {
+  await Workspace.deleteOne({ _id: workspaceId });
+  await Session.deleteMany({ workspaceId });
+  const ids = (await FSNode.find({ workspaceId }).select("_id").lean()).map((node) => node._id);
+  for(let i = 0; i < ids.length; i += 1000) await FileContent.deleteMany({ nodeId: { $in: ids.slice(i, i + 1000) } });
+  await FSNode.deleteMany({ workspaceId });
+}
+
+/** Sessions nobody has used since `date`. */
+export async function getUnusedWorkspaces(date: Date): Promise<string[]> {
+  // Sessions from before this was recorded count as used now.
+  await Workspace.updateMany({ lastUsedAt: { $exists: false } }, { $set: { lastUsedAt: new Date() } });
+  const workspaces = await Workspace.find({ lastUsedAt: { $lt: date } }).select("_id").limit(100).lean();
+  return workspaces.map(({ _id }) => String(_id));
 }

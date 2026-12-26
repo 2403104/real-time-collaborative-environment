@@ -10,13 +10,14 @@ import { stopDiskSync } from "../handlers/diskSync";
 import { pauseEditSync, stopEditSync } from "../handlers/editHandler";
 import { storeNow } from "../handlers/mirror";
 import { clearOutbox } from "../handlers/outbox";
-import { clientId, getConfiguredUsername, getServerUrl, session } from "../session";
+import { clientId, getConfiguredUsername, getMachineId, getServerUrl, session } from "../session";
 import { hideConnecting, hideRetry, showConnecting, showInfo, showRetry } from "../ui/notifications";
 import { clearPeople, showConnectionState } from "../ui/people";
+import { clearOwner } from "./owner";
 import { cancelTransfer, handleLiveMessage, handleSyncMessage } from "./messages";
 
 /** Has to be the same as PROTOCOL_VERSION of the server. */
-const PROTOCOL_VERSION = "3";
+const PROTOCOL_VERSION = "4";
 const MAX_RECONNECT_ATTEMPTS = 20;
 const MAX_RECONNECT_DELAY = 30_000;
 /** The server pings every 30 seconds. Without any sign of life a connection is dead. */
@@ -29,12 +30,36 @@ let live: WebSocket | null = null;
 /** True once the server has accepted us into the session. */
 let joined = false;
 let liveAttempts = 0;
+/** When we were accepted; 0 if we were not. */
+let joinedAt = 0;
+let hasGivenUp = false;
+let lastError = "";
 let liveTimer: NodeJS.Timeout | undefined;
 
 let sync: WebSocket | null = null;
 let syncReady = false;
 let syncAttempts = 0;
 let syncTimer: NodeJS.Timeout | undefined;
+
+let state: vscode.Memento;
+/** Set while this folder is in a session, so that it continues after reloading the window. */
+const REJOIN_KEY = "sync.rejoin";
+
+export function registerConnection(context: vscode.ExtensionContext): void {
+  state = context.workspaceState;
+  context.subscriptions.push(
+    // After the computer was asleep for a long time, for example.
+    vscode.window.onDidChangeWindowState(({ focused }) => { if(focused && hasGivenUp) reconnectNow(); })
+  );
+}
+
+export function shouldRejoin(): boolean {
+  return state.get<boolean>(REJOIN_KEY) === true;
+}
+
+export function setRejoin(value: boolean): void {
+  if(shouldRejoin() !== value) state.update(REJOIN_KEY, value);
+}
 
 export function createSession(workspaceName: string): void {
   disconnect();
@@ -49,12 +74,13 @@ export function joinSession(sessionKey: string): void {
 /** Throws if the address in the settings is not valid. */
 function openSocket(
   path: "/live" | "/sync",
-  parameters: Record<string, string>,
+  hello: Record<string, string>,
   onMessage: (message: any) => void,
   onClose: (code: number) => void
 ): WebSocket {
-  const query = new URLSearchParams({ ...parameters, clientId, protocol: PROTOCOL_VERSION });
-  const socket = new WebSocket(`${getServerUrl()}${path}?${query}`);
+  const socket = new WebSocket(getServerUrl() + path);
+  // Not in the address: servers and proxies often write addresses into log files.
+  socket.on("open", () => socket.send(JSON.stringify({ ...hello, type: "HELLO", clientId, protocol: PROTOCOL_VERSION })));
   let silence: NodeJS.Timeout | undefined;
   const heard = () => {
     clearTimeout(silence);
@@ -71,9 +97,17 @@ function openSocket(
       console.error(`[Sync] Received an invalid message on ${path}`);
       return;
     }
-    onMessage(message);
+    try {
+      onMessage(message);
+    } catch (err) {
+      console.error(`[Sync] Could not handle ${message?.type}:`, err);
+      socket.terminate(); // connecting again brings everything back in step
+    }
   });
-  socket.on("error", (err) => console.warn(`[Sync] Connection error on ${path}:`, err.message)); // "close" follows
+  socket.on("error", (err) => { // "close" follows
+    lastError = err.message || (err as any).code || "";
+    console.warn(`[Sync] Connection error on ${path}:`, lastError);
+  });
   socket.on("close", (code) => {
     clearTimeout(silence);
     onClose(code);
@@ -88,15 +122,18 @@ function getDelay(attempts: number): number {
 // -- LIVE --
 
 function connectLive(parameters: Record<string, string>): void {
+  hasGivenUp = false;
+  lastError = "";
   try {
     const socket: WebSocket = live = openSocket(
       "/live",
-      { ...parameters, machineId: vscode.env.machineId, username: getConfiguredUsername() },
+      { ...parameters, machineId: getMachineId(), username: getConfiguredUsername() },
       (message) => {
         if(socket !== live) return; // replaced by a newer connection
         if(message.type === "SESSION_READY") {
           joined = true;
-          liveAttempts = 0;
+          joinedAt = Date.now();
+          setRejoin(true);
           showConnectionState("connected");
           hideConnecting();
           if(hideRetry(LIVE_LOST)) showInfo("Connected again.");
@@ -105,19 +142,22 @@ function connectLive(parameters: Record<string, string>): void {
         if(message.type === "SESSION_READY") connectSync();
       },
       (code) => {
-        if(socket === live) handleLiveClosed(code);
+        if(socket === live) handleLiveClosed(code, parameters);
       }
     );
   } catch {
     vscode.window.showErrorMessage(`Sync: "${getServerUrl()}" is not a valid server address (setting sync.serverUrl).`);
     return;
   }
-  showConnectionState(session.key ? "reconnecting" : "connecting");
-  if(!session.key) showConnecting(getServerUrl());
+  showConnectionState(session.id ? "reconnecting" : "connecting");
+  if(!session.id) showConnecting(getServerUrl());
 }
 
-function handleLiveClosed(code: number): void {
+function handleLiveClosed(code: number, parameters: Record<string, string>): void {
   live = null;
+  // Not right after joining: if the connection keeps breaking, wait longer and longer.
+  if(joinedAt && Date.now() - joinedAt > MAX_RECONNECT_DELAY) liveAttempts = 0;
+  joinedAt = 0;
   joined = false;
   closeSync();
   hideRetry(SYNC_LOST);
@@ -125,33 +165,48 @@ function handleLiveClosed(code: number): void {
   pauseEditSync();
   clearPeople();
   // Codes from 4000 are refusals by our server; it has sent an ERROR with the reason.
-  if(session.key && code < 4000) {
+  if(session.id && code < 4000) {
     reconnectLive();
     return;
   }
-  hideRetry(LIVE_LOST);
-  showConnectionState("offline");
-  if(code < 4000) {
-    vscode.window.showErrorMessage(`Sync: Cannot reach the server at ${getServerUrl()}. Is it running? (setting sync.serverUrl)`);
+  if(code >= 4000) {
+    disconnect();
+    setRejoin(false);
+    return;
   }
+  showConnectionState("offline");
+  const reason = lastError ? ` (${lastError})` : "";
+  vscode.window.showErrorMessage(`Sync: Cannot reach the server at ${getServerUrl()}${reason}.`, "Try Again", "Open Settings").then((choice) => {
+    if(choice === "Open Settings") vscode.commands.executeCommand("workbench.action.openSettings", "sync.serverUrl");
+    if(choice === "Try Again" && !live) connectLive(parameters);
+  });
 }
 
 function reconnectLive(): void {
-  const connect = () => connectLive({ action: "join_session", sessionKey: session.key });
   if(liveAttempts >= MAX_RECONNECT_ATTEMPTS) {
     hideRetry(LIVE_LOST);
+    hasGivenUp = true;
     showConnectionState("offline");
     vscode.window.showErrorMessage(`Sync: Could not reconnect after ${MAX_RECONNECT_ATTEMPTS} attempts.`, "Reconnect").then((choice) => {
-      if(!choice || !session.key || live) return;
-      liveAttempts = 0;
-      connect();
+      if(choice) reconnectNow();
     });
     return;
   }
   showConnectionState("reconnecting");
   const delay = getDelay(liveAttempts++);
   showRetry(LIVE_LOST, `${liveAttempts} of ${MAX_RECONNECT_ATTEMPTS}`, delay);
-  liveTimer = setTimeout(connect, delay);
+  liveTimer = setTimeout(rejoin, delay);
+}
+
+function rejoin(): void {
+  connectLive({ action: "join_session", sessionKey: session.key });
+}
+
+function reconnectNow(): void {
+  if(!session.id || live) return;
+  clearTimeout(liveTimer);
+  liveAttempts = 0;
+  rejoin();
 }
 
 // -- SYNC --
@@ -161,7 +216,7 @@ function connectSync(): void {
   let openedAt = 0;
   const socket: WebSocket = sync = openSocket(
     "/sync",
-    { sessionKey: session.key },
+    { sessionId: session.id },
     (message) => {
       if(socket !== sync) return;
       if(message.type === "SYNC_READY") {
@@ -210,7 +265,9 @@ export function disconnect(): void {
   joined = false;
   socket?.close(1000);
   storeNow();
-  session.key = "";
+  hasGivenUp = false;
+  Object.assign(session, { id: "", key: "" });
+  clearOwner();
   stopDiskSync();
   clearOutbox();
   stopEditSync();

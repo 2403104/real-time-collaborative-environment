@@ -15,11 +15,11 @@ You do not have to start anything. It works in every window that is in a session
 | `rm a.txt`, `rm -rf folder` | The file or folder is deleted (on their computers through the trash) |
 | `git checkout`, `git stash`, `git pull` | All files that changed. `.git` itself is never shared |
 
-Changes usually arrive within a second. If the system reports no file events, it takes a few seconds, see [below](#how-changes-are-noticed).
+Changes usually arrive within a second. If the system reports no file events, it takes a little longer, see [below](#how-changes-are-noticed).
 
 ## Good to know
 
-- **Not shared:** the same things as everywhere else, such as files excluded by `.gitignore`, `.env`, `node_modules`, binary files and files over 2 MB. See the [README](README.md#good-to-know).
+- **Not shared:** the same things as everywhere else, such as files excluded by `.gitignore`, `.env`, `node_modules`, binary files and files over 2 MB. See the [README](README.md#security-and-privacy).
 - **Deleting a lot:** if more than 50 shared files disappear at once, you are asked whether to delete them for everybody. If you decline, they are restored.
 - **Creating a lot:** you are also asked before more than 2,000 new files are shared.
 - **Same file open with unsaved text:** the change is merged into the editor. When you save, VS Code may still say that the file on disk is newer. Choose **Overwrite**, because the text in the editor already contains both.
@@ -37,7 +37,7 @@ So the extension compares the folder with how it looked before. It reads names, 
 
 1. an event of the file watcher, if there is one
 2. a command that finishes in the VS Code terminal
-3. a timer, every 3 seconds, or less often in very large folders (at most 1% of the time is spent on it)
+3. a timer, every second, or less often in very large folders (at most 1% of the time is spent on it)
 
 The events make it fast, the timer makes it reliable.
 
@@ -86,7 +86,7 @@ If you change a file with a command while somebody else renames it, your change 
 
 ## Troubleshooting
 
-**Changes arrive only after a few seconds.** The limit for file watchers is probably reached. On Linux you can raise it:
+**Changes arrive with a delay of more than a second.** The limit for file watchers is probably reached. On Linux you can raise it:
 
 ```bash
 echo "fs.inotify.max_user_instances=512" | sudo tee /etc/sysctl.d/60-inotify.conf

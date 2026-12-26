@@ -6,6 +6,8 @@ export interface IFSNode extends Document {
   name: string;
   type: "folder" | "file";
   path: string;
+  /** Characters in the file, to limit how much a session can store. */
+  size: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -29,6 +31,10 @@ const FSNodeSchema = new Schema<IFSNode>(
     path: {
       type: String,
       required: true,
+    },
+    size: {
+      type: Number,
+      default: 0,
     },
   },
   {

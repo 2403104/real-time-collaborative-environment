@@ -28,17 +28,20 @@ export async function onSyncMessage(user: ConnectedUser, data: Buffer): Promise<
     });
     return;
   }
+  if(!handler) {
+    await handleSyncRequest(user, message); // errors close the connection, see handleSocket()
+    return;
+  }
   let result: ChangeResult = { ok: true };
   try {
     // Two users changing the tree at the same time must not get in each other's way.
-    if(handler) result = await withTreeLock(user.workspaceId, () => handler(user, message)) ?? result;
-    else await handleSyncRequest(user, message);
+    result = await withTreeLock(user.workspaceId, () => handler(user, message)) ?? result;
   } catch (err: any) {
     result = { ok: false };
     console.error(`[Server] Could not process ${message.type} from ${user.username}:`, err);
     sendSync(user, { type: "ERROR", code: "SERVER_ERROR", message: `The server could not process ${message.type}` });
   }
-  if(handler && Number.isSafeInteger(message.seq)) {
+  if(Number.isSafeInteger(message.seq)) {
     user.treeDone = message.seq;
     sendSync(user, { type: "TREE_ACK", seq: message.seq, ...result });
     continueWaitingOpens(user);

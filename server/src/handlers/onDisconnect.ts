@@ -1,14 +1,15 @@
-import { WebSocket } from "ws";
+import { touchWorkspace } from "../db/operation";
 import { closeFile, getFileOf, getSessionFiles } from "../session/openFiles";
 import { updatePresence } from "../session/presence";
-import { getUserFromWs, removeUser } from "../session/sessionManager";
+import { ConnectedUser, getSessionUsers, isConnected, removeUser } from "../session/sessionManager";
 
-export async function onDisconnect(ws: WebSocket): Promise<void> {
-  const user = getUserFromWs(ws);
-  if(!user) return; // never joined, or reconnected with a new socket
-  const files = getSessionFiles(user.sessionKey).filter((file) => getFileOf(user, file.fileId));
+/** The connection was closed, or somebody was removed from the session. */
+export async function onDisconnect(user: ConnectedUser): Promise<void> {
+  if(!isConnected(user)) return; // removed already, or reconnected with a new socket
+  const files = getSessionFiles(user.workspaceId).filter((file) => getFileOf(user, file.fileId));
   removeUser(user);
-  updatePresence(user.sessionKey);
+  updatePresence(user.workspaceId);
   console.log(`[Disconnect] ${user.username} left`);
   await Promise.all(files.map((file) => closeFile(user, file)));
+  if(getSessionUsers(user.workspaceId).length === 0) await touchWorkspace(user.workspaceId);
 }

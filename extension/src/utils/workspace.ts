@@ -20,13 +20,36 @@ export function toSharedPath(uri: vscode.Uri): string | null {
   return isSharedPath(relative) ? relative : null;
 }
 
+/** Windows does not allow some names that are fine elsewhere, and "nul" or "com1" are devices there. */
+export function isPossibleHere(sharedPath: string, platform: string = process.platform): boolean {
+  if(platform !== "win32") return true;
+  return !/[<>"|?*]/.test(sharedPath)
+    && !sharedPath.split("/").some((part) => /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(part));
+}
+
+/**
+ * On Windows and macOS "A.txt" and "a.txt" are the same file. True if there is something with
+ * the same name in other letters, so that writing this path would hit the wrong file.
+ */
+export function isTakenByOtherCase(sharedPath: string): boolean {
+  const root = getWorkspaceRoot();
+  if(!root || process.platform === "linux") return false;
+  const absolute = path.join(root, sharedPath);
+  if(!fs.existsSync(absolute)) return false;
+  try {
+    return !fs.readdirSync(path.dirname(absolute)).includes(path.basename(absolute));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Location of a shared path on this computer. Returns null for anything that would end up
  * outside of the shared folder, also by way of a symbolic link.
  */
 export function toAbsolutePath(sharedPath: unknown): string | null {
   const root = getWorkspaceRoot();
-  if(!root || !isSharedPath(sharedPath)) return null;
+  if(!root || !isSharedPath(sharedPath) || !isPossibleHere(sharedPath)) return null;
   const absolute = path.join(root, sharedPath);
   try {
     let existing = absolute;
@@ -51,10 +74,11 @@ export function hashText(text: string): string {
 export function readTextFile(absolutePath: string): string | null {
   try {
     const stat = fs.statSync(absolutePath);
-    if(!stat.isFile() || stat.size > MAX_FILE_LENGTH) return null;
+    if(!stat.isFile() || stat.size > MAX_FILE_LENGTH * 4) return null; // the limit is in characters
     const data = fs.readFileSync(absolutePath);
     if(data.includes(0)) return null;
-    return normalizeEol(new TextDecoder("utf-8", { fatal: true }).decode(data));
+    const text = normalizeEol(new TextDecoder("utf-8", { fatal: true }).decode(data));
+    return text.length <= MAX_FILE_LENGTH ? text : null;
   } catch {
     return null;
   }

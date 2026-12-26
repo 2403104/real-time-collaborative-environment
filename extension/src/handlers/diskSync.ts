@@ -30,7 +30,7 @@ type Listing = Map<string, Entry>;
 
 /** Something counts only if it is the same in two looks: programs often use temporary files. */
 const SETTLE_TIME = 300;        // ms
-const MIN_INTERVAL = 3000;      // ms
+const MIN_INTERVAL = 1000;      // ms
 /** Look less often if that takes long: at most 1 % of the time. */
 const INTERVAL_FACTOR = 100;
 /** Ask before deleting more files than this for everybody. */
@@ -175,7 +175,7 @@ async function updateIgnored(paths: string[]): Promise<void> {
 
 /** Compares the folder with how it was before and shares the differences. */
 async function scan(): Promise<void> {
-  if(!isActive || !session.key || isAnythingMoving()) return;
+  if(!isActive || !session.id || isAnythingMoving()) return;
   const start = Date.now();
   checkGitignore();
   const listing = await list();
@@ -294,13 +294,13 @@ function shareDeletes(gone: string[], files: Set<string>): boolean {
 
 async function askToDelete(count: number): Promise<void> {
   pauseDiskSync();
-  const sessionKey = session.key;
+  const sessionId = session.id;
   const choice = await vscode.window.showWarningMessage(
     `${count} shared files are gone from this folder. Delete them for everybody?`,
     { modal: true, detail: "Otherwise they are restored here." },
     "Delete for Everybody"
   );
-  if(session.key !== sessionKey) return;
+  if(session.id !== sessionId) return;
   if(choice === "Delete for Everybody") {
     mayDeleteMany = true;
     isActive = true;

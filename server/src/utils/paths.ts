@@ -7,6 +7,8 @@ const IGNORED = new Set([
   "node_modules", "dist", "out", "build", ".next", ".nuxt", ".cache",
   "__pycache__", ".venv", "venv",
   ".ds_store", "thumbs.db",
+  // Often contain passwords and keys.
+  ".ssh", ".aws", ".netrc", ".npmrc", "id_rsa", "id_ecdsa", "id_ed25519",
 ]);
 
 /** Largest file that is shared, in characters. */
@@ -23,8 +25,9 @@ export function isSharedPath(value: unknown): value is string {
   return value.split("/").every((part) => {
     // Covers "", "." and ".." as well as "name." and "name ", which Windows treats as "name".
     if(part === "" || part.endsWith(".") || part.endsWith(" ")) return false;
+    if(Buffer.byteLength(part) > 255) return false; // no system can store it
     const name = part.toLowerCase();
-    return !IGNORED.has(name) && name !== ".env" && !name.startsWith(".env.");
+    return !IGNORED.has(name) && name !== ".env" && !name.startsWith(".env.") && !name.endsWith(".pem");
   });
 }
 

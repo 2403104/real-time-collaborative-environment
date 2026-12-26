@@ -9,7 +9,7 @@ test("paths that leave the folder or are dangerous are refused", () => {
     "", ".", "..", "../a", "a/../../b", "a/..", "/etc/passwd", "a//b", "a/", "./a", "C:/x", "C:x", "a\\b", "..\\a",
     "a\0b", "a\nb", "a:stream", ".git/hooks/pre-commit", ".GIT/config", "src/.git/config", ".git./config", ".git /config",
     ".vscode/tasks.json", ".env", ".env.local", "server/.env", "node_modules/x/index.js", ".sync.json", ".sync-backup/a",
-    "a".repeat(1001), null, undefined, 1, {}, ["a"],
+    "a".repeat(1001), "漢".repeat(86), ".ssh/config", "certs/Server.PEM", null, undefined, 1, {}, ["a"],
   ]) assert.equal(isSharedPath(value), false, JSON.stringify(value));
 });
 

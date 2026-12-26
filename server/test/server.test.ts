@@ -1,132 +1,11 @@
-// Starts the real server and talks to it over WebSockets. Needs a MongoDB for testing:
-// TEST_MONGO_URI=mongodb://localhost:27017/synctest npm test
+// How the server handles sessions, files and edits. See client.ts for what this needs.
 import assert from "node:assert/strict";
-import { ChildProcess, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
-import { WebSocket } from "ws";
 import { computeHash } from "../src/db/operation";
-
-const mongoUri = process.env.TEST_MONGO_URI;
-const options = { skip: mongoUri ? false : "TEST_MONGO_URI is not set" };
-const port = 20000 + (process.pid % 20000);
-let server: ChildProcess;
-
-function startServer(): Promise<void> {
-  server = spawn(process.execPath, ["--require", "ts-node/register/transpile-only", "src/server.ts"], {
-    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", MONGO_URI: mongoUri },
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  return new Promise((resolve, reject) => {
-    server.stdout!.on("data", (data) => { if(String(data).includes("Listening")) resolve(); });
-    server.on("exit", (code) => reject(new Error(`server stopped with ${code}`)));
-  });
-}
-
-async function stopServer(): Promise<void> {
-  const stopped = new Promise((resolve) => server.once("exit", resolve));
-  server.kill("SIGTERM");
-  await stopped;
-}
+import { Channel, mongoUri, options, sleep, startServer, stopServer, TestClient } from "./client";
 
 before(async () => { if(mongoUri) await startServer(); });
 after(async () => { if(mongoUri) await stopServer(); });
-
-type Matcher = string | ((message: any) => boolean);
-
-/** One connection, and the messages that arrived on it. */
-class Channel {
-  messages: any[] = [];
-  closeCode = 0;
-
-  constructor(readonly ws: WebSocket) {
-    ws.on("message", (data) => this.messages.push(JSON.parse(data.toString())));
-    ws.on("close", (code) => { this.closeCode = code; });
-    ws.on("error", () => {});
-  }
-
-  send(message: object | string): void {
-    this.ws.send(typeof message === "string" ? message : JSON.stringify(message));
-  }
-
-  /** Waits for a message and removes it and everything before it. */
-  async next(matches: Matcher): Promise<any> {
-    const matcher = typeof matches === "string" ? (message: any) => message.type === matches : matches;
-    for(let waited = 0; waited < 5000; waited += 5) {
-      const index = this.messages.findIndex(matcher);
-      if(index >= 0) return this.messages.splice(0, index + 1)[index];
-      await sleep(5);
-    }
-    throw new Error(`no ${matches}, only ${JSON.stringify(this.messages).slice(0, 500)}`);
-  }
-
-  async closed(): Promise<number> {
-    for(let waited = 0; waited < 5000 && !this.closeCode; waited += 5) await sleep(5);
-    return this.closeCode;
-  }
-}
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-class TestClient {
-  live!: Channel;
-  sync!: Channel;
-  key = "";
-  private seq = 0;
-  private constructor(private clientId: string) {}
-
-  static async connect(sessionKey?: string, username = "test", clientId: string = randomUUID()): Promise<TestClient> {
-    const client = new TestClient(clientId);
-    const query = new URLSearchParams({ machineId: "test", clientId, username, workspaceName: "test", protocol: "3" });
-    query.set("action", sessionKey === undefined ? "new_session" : "join_session");
-    if(sessionKey !== undefined) query.set("sessionKey", sessionKey);
-    client.live = new Channel(new WebSocket(`ws://127.0.0.1:${port}/live?${query}`));
-    const first = await client.live.next((message) => message.type === "SESSION_READY" || message.type === "ERROR");
-    client.key = first.sessionKey;
-    if(client.key) await client.connectSync();
-    return client;
-  }
-
-  async connectSync(): Promise<void> {
-    this.sync = new Channel(new WebSocket(`ws://127.0.0.1:${port}/sync?${new URLSearchParams({ sessionKey: this.key, clientId: this.clientId })}`));
-    await this.sync.next("SYNC_READY");
-  }
-
-  /** Sends a CREATE, DELETE or RENAME and returns its number. */
-  change(message: object): number {
-    this.sync.send({ ...message, seq: ++this.seq });
-    return this.seq;
-  }
-
-  async changed(message: object): Promise<void> {
-    const seq = this.change(message);
-    await this.sync.next((answer) => answer.type === "TREE_ACK" && answer.seq === seq);
-  }
-
-  async open(path: string, content?: string, more: object = {}): Promise<any> {
-    const openId = randomUUID();
-    this.live.send({ type: "FILE_OPEN", path, openId, content, ...more });
-    return this.live.next((message) => message.openId === openId);
-  }
-
-  close(): void {
-    this.live.ws.close();
-  }
-
-  /** What a user who joins now would get. */
-  async folder(local: Record<string, string> = {}): Promise<{ files: Record<string, string>; folders: string[]; extraFiles: string[] }> {
-    this.sync.send({ type: "SYNC_REQUEST", files: local });
-    const { extraFiles } = await this.sync.next("SYNC_START");
-    const files: Record<string, string> = {};
-    const folders: string[] = [];
-    for(;;) {
-      const message = await this.sync.next((m) => m.type === "SYNC_FILES" || m.type === "SYNC_DONE");
-      if(message.type === "SYNC_DONE") return { files, folders: folders.sort(), extraFiles };
-      for(const { path, content } of message.files) files[path] = content;
-      folders.push(...message.folders);
-    }
-  }
-}
 
 test("files, folders, renaming and deleting", options, async () => {
   const a = await TestClient.connect();
@@ -248,10 +127,12 @@ test("edits survive a restart of the server", options, async () => {
 });
 
 test("/sync needs an accepted /live connection", options, async () => {
-  const channel = new Channel(new WebSocket(`ws://127.0.0.1:${port}/sync?sessionKey=x&clientId=y`));
+  const channel = await Channel.open("/sync");
+  channel.send({ type: "HELLO", sessionId: "x", clientId: "0123456789abcdef" });
   assert.equal(await channel.closed(), 1008);
   const a = await TestClient.connect();
-  const spy = new Channel(new WebSocket(`ws://127.0.0.1:${port}/sync?sessionKey=${a.key}&clientId=unknown`));
+  const spy = await Channel.open("/sync");
+  spy.send({ type: "HELLO", sessionId: a.ready.sessionId, clientId: "0123456789abcdef" });
   assert.equal(await spy.closed(), 1008);
   a.close();
   await a.sync.closed(); // ends together with /live

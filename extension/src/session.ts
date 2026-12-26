@@ -2,25 +2,46 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import * as vscode from "vscode";
 import { getWorkspaceRoot } from "./utils/workspace";
 
 const SYNC_FILE = ".sync.json";
 const LOCAL_FILES = [SYNC_FILE, ".sync-backup/"];
 
+/** Identifies this computer to the server, without telling it the id VS Code uses. */
+export function getMachineId(): string {
+  return createHash("sha256").update(`syncstream:${vscode.env.machineId}`).digest("hex");
+}
+
 /** Identifies this window to the server. Several windows on one computer are different users. */
 export const clientId = randomUUID();
 
-export const session = { key: "", userId: "", username: "" };
+export const session = {
+  /** Stays the same, also if the key is changed. Empty while not in a session. */
+  id: "",
+  /** Needed to join. */
+  key: "",
+  userId: "",
+  username: "",
+  /** We have started this session. */
+  isOwner: false,
+};
 
 export function getConfiguredUsername(): string {
-  return vscode.workspace.getConfiguration("sync").get<string>("username")?.trim() || os.userInfo().username;
+  const configured = vscode.workspace.getConfiguration("sync").get<string>("username")?.trim();
+  if(configured) return configured;
+  try {
+    return os.userInfo().username || "guest";
+  } catch {
+    return "guest"; // some containers have no user names
+  }
 }
 
 export function getServerUrl(): string {
   const url = vscode.workspace.getConfiguration("sync").get<string>("serverUrl")?.trim() || "ws://localhost:8080";
-  return url.replace(/\/+$/, "");
+  // People often copy the address from the browser.
+  return url.replace(/\/+$/, "").replace(/^http(s?):/i, "ws$1:");
 }
 
 export function readSavedKey(): string {

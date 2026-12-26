@@ -2,6 +2,7 @@
 import * as vscode from "vscode";
 import { goToUser } from "../handlers/editHandler";
 import { session } from "../session";
+import { removePerson } from "../socket/owner";
 import { toSharedPath } from "../utils/workspace";
 import { removeCursors } from "./cursors";
 
@@ -21,7 +22,13 @@ type ConnectionState = "offline" | "connecting" | "reconnecting" | "connected";
 interface PersonItem extends vscode.QuickPickItem {
   userId?: string;
   path?: string;
+  name?: string;
 }
+
+const removeButton: vscode.QuickInputButton = {
+  iconPath: new vscode.ThemeIcon("trash"),
+  tooltip: "Remove from the session",
+};
 
 let statusBar: vscode.StatusBarItem;
 let picker: vscode.QuickPick<PersonItem> | null = null;
@@ -35,7 +42,10 @@ export function registerPeople(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     statusBar,
     vscode.window.onDidChangeActiveTextEditor(refresh),
-    vscode.commands.registerCommand("sync.showPeople", showPeople)
+    vscode.commands.registerCommand("sync.showPeople", showPeople),
+    vscode.commands.registerCommand("sync.removePerson", choosePerson),
+    vscode.commands.registerCommand("sync.start", chooseStart),
+    vscode.workspace.onDidChangeWorkspaceFolders(refresh)
   );
 }
 
@@ -98,8 +108,13 @@ function label({ id, name }: Person): string {
 function refresh(): void {
   if(!statusBar) return;
   if(state === "offline") {
-    statusBar.hide();
     picker?.hide();
+    statusBar.text = "$(organization) Collaborate";
+    statusBar.tooltip = "Sync: start or join a session";
+    statusBar.command = "sync.start";
+    statusBar.accessibilityInformation = undefined;
+    if(vscode.workspace.workspaceFolders?.length) statusBar.show();
+    else statusBar.hide();
     return;
   }
   statusBar.show();
@@ -146,6 +161,8 @@ function listPeople(): PersonItem[] {
     description,
     userId: person.id,
     path: file ?? undefined,
+    name: person.name,
+    buttons: session.isOwner && person.id !== session.userId ? [removeButton] : [],
   });
   section(`Editing ${path}`, editing.map((person) => entry("edit", person, path)));
   section(`Viewing ${path}`, viewing.map((person) => entry("eye", person, path)));
@@ -170,9 +187,34 @@ function showPeople(): void {
     current.hide();
     if(item?.userId && item.path && item.userId !== session.userId) goToUser(item.userId, item.path);
   });
+  current.onDidTriggerItemButton(({ item }) => {
+    current.hide();
+    if(item.userId) void removePerson(item.userId, item.name ?? "this person");
+  });
   current.onDidHide(() => {
     current.dispose();
     if(picker === current) picker = null;
   });
   current.show();
+}
+
+/** Behind the status bar item while we are not in a session. */
+async function chooseStart(): Promise<void> {
+  const choice = await vscode.window.showQuickPick([
+    { label: "$(add) New Session", detail: "Share this folder and get a key to invite others", command: "sync.newSession" },
+    { label: "$(plug) Join Existing Session", detail: "Enter a key you were given", command: "sync.joinSession" },
+  ], { title: "SyncStream Collab" });
+  if(choice) await vscode.commands.executeCommand(choice.command);
+}
+
+/** Only for the person who started the session. */
+async function choosePerson(): Promise<void> {
+  const others = [...people.values()].filter(({ id }) => id !== session.userId);
+  if(others.length === 0) {
+    vscode.window.showInformationMessage("Sync: Nobody else is in the session.");
+    return;
+  }
+  const items = others.map(({ id, name }) => ({ label: name.replace(/\$\(/g, "$ ("), id, name }));
+  const choice = await vscode.window.showQuickPick(items, { title: "Remove a person from the session" });
+  if(choice) await removePerson(choice.id, choice.name);
 }
