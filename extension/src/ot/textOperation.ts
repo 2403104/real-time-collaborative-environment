@@ -71,6 +71,42 @@ export function apply(text: string, op: TextOperation): string {
   return result;
 }
 
+/** The operation that undoes `op`; `text` is the document before `op`. */
+export function invert(text: string, op: TextOperation): TextOperation {
+  const inverse: TextOperation = [];
+  let index = 0;
+  for (const part of op) {
+    if (typeof part === "string") {
+      push(inverse, -part.length);
+    } else if (part > 0) {
+      push(inverse, part);
+      index += part;
+    } else {
+      push(inverse, text.slice(index, index - part));
+      index -= part;
+    }
+  }
+  return inverse;
+}
+
+/** Where a cursor is after the operation. Text inserted at the cursor ends up before it. */
+export function transformOffset(op: TextOperation, offset: number): number {
+  let index = 0; // in the document before the operation
+  let result = offset;
+  for (const part of op) {
+    if (index > offset) break;
+    if (typeof part === "string") {
+      result += part.length;
+    } else if (part > 0) {
+      index += part;
+    } else {
+      result -= Math.min(-part, offset - index);
+      index -= part;
+    }
+  }
+  return result;
+}
+
 /** One replacement in the original document. */
 export interface TextEdit {
   offset: number;
@@ -126,7 +162,10 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
-/** Smallest single replacement that turns one text into the other. */
+/** Give up looking for the smallest difference beyond this many inserted and deleted characters. */
+const MAX_DIFFERENCES = 2000;
+
+/** The smallest operation that turns one text into the other; for very different texts a simple one. */
 export function diff(from: string, to: string): TextOperation {
   const shortest = Math.min(from.length, to.length);
   let start = 0;
@@ -143,10 +182,88 @@ export function diff(from: string, to: string): TextOperation {
 
   const op: TextOperation = [];
   push(op, start);
-  push(op, to.slice(start, to.length - end));
-  push(op, -(from.length - end - start));
+  diffMiddle(op, from.slice(start, from.length - end), to.slice(start, to.length - end));
   push(op, end);
   return op;
+}
+
+function diffMiddle(op: TextOperation, from: string, to: string): void {
+  if (from && to) {
+    const byCharacter = findCommon(Array.from(from), Array.from(to));
+    if (byCharacter) return pushDifferences(op, byCharacter, from, to);
+    // Too many differences: compare whole lines instead.
+    const byLine = findCommon(from.split(/(?<=\n)/), to.split(/(?<=\n)/));
+    if (byLine) return pushDifferences(op, byLine, from, to);
+  }
+  push(op, to);
+  push(op, -from.length);
+}
+
+/** Adds an operation that keeps the common parts, given as [offset in from, offset in to, length]. */
+function pushDifferences(op: TextOperation, common: [number, number, number][], from: string, to: string): void {
+  let i = 0;
+  let j = 0;
+  for (const [fromOffset, toOffset, length] of [...common, [from.length, to.length, 0]]) {
+    push(op, to.slice(j, toOffset));
+    push(op, i - fromOffset);
+    push(op, length);
+    i = fromOffset + length;
+    j = toOffset + length;
+  }
+}
+
+/**
+ * Longest common subsequence of two lists of strings (algorithm of Myers). Returns null if they
+ * have too many differences, or so little in common that keeping it would only be confusing.
+ */
+function findCommon(a: string[], b: string[]): [number, number, number][] | null {
+  const limit = Math.min(a.length + b.length, MAX_DIFFERENCES);
+  // reached[k + limit + 1]: how far one gets in `a` on diagonal k (index in a - index in b)
+  const reached = new Int32Array(2 * limit + 3);
+  const history: Int32Array[] = [];
+  for (let d = 0; d <= limit; d++) {
+    history.push(reached.slice(limit + 1 - d - 1, limit + 1 + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      const at = k + limit + 1;
+      let x = k === -d || (k !== d && reached[at - 1] < reached[at + 1]) ? reached[at + 1] : reached[at - 1] + 1;
+      while (x < a.length && x - k < b.length && a[x] === b[x - k]) x++;
+      reached[at] = x;
+      if (x >= a.length && x - k >= b.length) return trace(a, b, history);
+    }
+  }
+  return null;
+}
+
+function trace(a: string[], b: string[], history: Int32Array[]): [number, number, number][] | null {
+  const pairs: [number, number][] = []; // equal elements, last one first
+  let x = a.length;
+  let y = b.length;
+  for (let d = history.length - 1; d >= 0; d--) {
+    const reached = (k: number) => history[d][k + d + 1];
+    const k = x - y;
+    const previous = d === 0 ? 0 : k === -d || (k !== d && reached(k - 1) < reached(k + 1)) ? k + 1 : k - 1;
+    const previousX = d === 0 ? 0 : reached(previous);
+    const previousY = previousX - previous;
+    while (x > previousX && y > previousY) pairs.push([--x, --y]);
+    x = previousX;
+    y = previousY;
+  }
+  if (pairs.length * 2 < Math.min(a.length, b.length)) return null;
+
+  const result: [number, number, number][] = [];
+  let i = 0;
+  let j = 0;
+  let fromOffset = 0;
+  let toOffset = 0;
+  for (const [nextI, nextJ] of pairs.reverse()) {
+    while (i < nextI) fromOffset += a[i++].length;
+    while (j < nextJ) toOffset += b[j++].length;
+    const { length } = a[i];
+    const last = result[result.length - 1];
+    if (last && last[0] + last[2] === fromOffset && last[1] + last[2] === toOffset) last[2] += length;
+    else result.push([fromOffset, toOffset, length]);
+  }
+  return result;
 }
 
 /** Reads an operation piece by piece. */

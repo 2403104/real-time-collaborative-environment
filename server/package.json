@@ -1,19 +1,19 @@
 {
   "name": "sync-project-server",
   "version": "1.0.0",
-  "main": "index.js",
+  "main": "dist/server.js",
   "scripts": {
-    "build" : "tsc",
-    "start" : "node dist/server.js",
-    "dev" : "ts-node src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev": "ts-node src/server.ts",
+    "build:engine": "cd cpp-engine && npm install",
+    "test": "node --require ts-node/register/transpile-only --test --test-force-exit \"test/*.test.ts\"",
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "cors": "^2.8.6",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
-    "mongoose": "^7.0.0",
-    "node-addon-api": "^8.7.0",
+    "mongoose": "^9.13.6",
     "ws": "^8.20.0"
   },
   "keywords": [],
@@ -21,7 +21,6 @@
   "license": "ISC",
   "description": "",
   "devDependencies": {
-    "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^25.5.0",
     "@types/ws": "^8.18.1",

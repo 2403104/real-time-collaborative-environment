@@ -3,9 +3,13 @@
 
 namespace CppEngine {
   
+  // Only walks down the right side: leftLen already holds the length of everything to the left.
   static int subtreeLen(PieceNode* node, PieceNode* nil) {
-    if(node == nil) return 0;
-    return subtreeLen(node -> left, nil) + node -> piece.length + subtreeLen(node -> right, nil);
+    int total = 0;
+    for(; node != nil; node = node -> right) {
+      total += node -> leftLen + node -> piece.length;
+    }
+    return total;
   }
 
   // New file or Mongodb load
@@ -424,8 +428,26 @@ namespace CppEngine {
 
     void PieceTable::insert(int offset, const std::u16string& text) {
       if(text.empty()) return;
+      if(offset < 0 || offset > _totalLength) {
+        throw std::out_of_range("PieceTable::insert - offset out of range");
+      }
       int addStart = static_cast<int>(_add.size());
       _add += text;
+      // Continuous typing: extend the piece that was written last instead of creating a new one.
+      if(_root != _nil) {
+        FindResult at = findNode(offset);
+        Piece& piece = at.node -> piece;
+        if(
+          piece.bufferType == BufferType::ADD &&
+          at.offsetInPiece == piece.length &&
+          piece.start + piece.length == addStart
+        ) {
+          piece.length += static_cast<int>(text.size());
+          _totalLength += static_cast<int>(text.size());
+          updateLeftLen(at.node);
+          return;
+        }
+      }
       Piece newPiece { BufferType::ADD, addStart, static_cast<int>(text.size()) };
       PieceNode* newNode = makeNode(newPiece);
       if(_root == _nil) {
@@ -444,6 +466,8 @@ namespace CppEngine {
         insertNodeAfter(rightmost, newNode);
       } else if(found.offsetInPiece == 0) {
         insertNodeBefore(found.node, newNode);
+      } else if(found.offsetInPiece == found.node -> piece.length) {
+        insertNodeAfter(found.node, newNode);
       } else {
         Piece leftPiece { found.node -> piece.bufferType, found.node -> piece.start, found.offsetInPiece };
         Piece rightPiece { found.node -> piece.bufferType, found.node -> piece.start + found.offsetInPiece, found.node -> piece.length - found.offsetInPiece };

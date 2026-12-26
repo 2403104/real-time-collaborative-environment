@@ -1,0 +1,69 @@
+# SyncStream Collab
+
+Edit the same project together in VS Code, in real time. One person starts a session and shares its key; everybody who joins gets the files and sees every change as it is typed.
+
+## What it does
+
+- **Live editing.** Edits made at the same time are merged, so everybody ends up with the same text. This includes completions, snippets, multiple cursors, emoji, and files with LF and CRLF line breaks.
+- **Cursors.** You see where the others are, in their own colour and with their name.
+- **Undo for your own edits.** `Ctrl+Z` never removes what somebody else typed.
+- **Whole projects.** Existing files are shared when you start a session. Creating, deleting, renaming and moving files and folders is synced too.
+- **Bad connections.** You can keep typing while offline. Your edits are merged when the connection is back.
+- **Nothing gets lost.** If joining a session would replace one of your files, your version is moved to `.sync-backup` first.
+
+## Getting started
+
+[SETUP.md](SETUP.md) explains how to build and start the server and how to install the extension. After that:
+
+1. Open a folder and run **Sync: New Session** (`Ctrl+Shift+P`). Copy the session key.
+2. In another window, or on another computer, open an empty folder, run **Sync: Join Existing Session** and paste the key.
+
+The status bar shows who is there, for example `4 | ✎ 1 | 👁 2`: four people connected, one editing and two viewing the file you have open. Click it for the list of names; select a person to go to their cursor.
+
+| Command | |
+|---|---|
+| Sync: New Session | Share the open folder |
+| Sync: Join Existing Session | Join with a session key |
+| Sync: Leave Session | Stop syncing; the files stay on your computer |
+| Sync: Copy Session Key | |
+| Sync: Show People | Everybody in the session and the file they have open |
+
+| Setting | Default | |
+|---|---|---|
+| `sync.serverUrl` | `ws://localhost:8080` | Address of the server |
+| `sync.username` | your user account | Name the others see. If two people use the same name, the second one becomes `name (2)` |
+
+## Good to know
+
+- **The session key gives full access to the shared files.** Share it only with people you trust.
+- These are never shared: `.git`, `.vscode`, `.env` files, `node_modules`, build folders (`dist`, `out`, `build`), files excluded by `.gitignore`, binary files and files over 2 MB.
+- Files created, changed or deleted outside of VS Code are not noticed right away. Changes are shared when you open the file or join again; a file deleted that way comes back when you join again.
+- **Edit > Undo** in the menu is VS Code's own undo, which also undoes edits of others. Use `Ctrl+Z`.
+
+## How it works
+
+```
+extension/   VS Code extension (TypeScript)
+server/      WebSocket server (TypeScript), stores sessions in MongoDB
+  cpp-engine/  text of the open files as a piece table (C++, Node addon)
+  test/        tests
+```
+
+- Every edit is an operation such as `[5, "abc", -2, 10]`: keep 5 characters, insert `abc`, delete 2, keep 10. The server puts all edits of a file in one order and numbers them. An edit based on an older revision is adjusted to those made since (operational transformation), by the server and in the same way by the extension.
+- Positions count UTF-16 units, like VS Code, and every line break as one character.
+- A client sends one edit at a time and collects further ones until it is confirmed.
+- The server saves a file 3 seconds after the last edit, when nobody has it open anymore, and when it shuts down.
+
+`textOperation.ts` and the path rules exist in both the server and the extension and have to stay the same. A test checks this.
+
+## Tests
+
+```bash
+cd server
+npm test
+```
+
+They compare the C++ engine with plain strings and simulate users who type at the same time, lose the connection and undo, using the real code of the server and the extension.
+
+- `SEEDS=5000 npm test` runs more random cases (default 300).
+- `TEST_MONGO_URI=mongodb://localhost:27017/synctest npm test` also starts the server and tests it over WebSockets. Use a separate database.

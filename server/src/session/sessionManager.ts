@@ -1,208 +1,87 @@
+import crypto from "crypto";
 import { WebSocket } from "ws";
+import { OutgoingMessage } from "../protocol";
 
 export interface ConnectedUser {
   ws: WebSocket;
+  /** Chosen by the client and kept over reconnects. Secret: whoever knows it can take over the connection. */
+  clientId: string;
+  /** What other users see. */
   userId: string;
   username: string;
-  machineId: string;
   sessionKey: string;
   workspaceId: string;
 }
 
-interface FileEntry {
-  filePath: string;
-  viewers:  Set<string>; // Set<userId>
+const sessions = new Map<string, Map<string, ConnectedUser>>(); // sessionKey -> clientId -> user
+const usersBySocket = new Map<WebSocket, ConnectedUser>();
+
+export function publicId(clientId: string): string {
+  return crypto.createHash("sha256").update(clientId).digest("hex").slice(0, 16);
 }
 
-interface SessionEntry {
-  users: Map<string, ConnectedUser>;   // userId -> connectedUser
-  openFiles: Map<string, Set<string>>; // userId -> fileIds
-  fileViewers: Map<string, FileEntry>; // fileId -> FileEntry
-  pathToId: Map<string, string>;       // filePath -> fileId (THE NEW MAP)
-}
-
-const sessions = new Map<string, SessionEntry>(); // sessionKey -> Entry
-
-const wsIndex = new Map<WebSocket, {sessionKey: string, userId: string}>(); // reverse look up
-
-function getOrCreateSession(sessionKey: string) : SessionEntry {
-  if(!sessions.has(sessionKey)) {
-    sessions.set(sessionKey, {
-      users: new Map(),
-      openFiles: new Map(),
-      fileViewers: new Map(),
-      pathToId: new Map(), // Initialize the new map
-    });
-  }
-  return sessions.get(sessionKey)!;
-}
-
-export function joinUserNameAndMachineId(username: string, machineId: string) : string {
-  return `${username}(@${machineId})`;
-}
-
-export function joinPathSessionKey(path: string, sessionKey: string) : string {
-  return `${sessionKey}:${path}`;
-}
-
-export function getUserFromWs(ws: WebSocket): ConnectedUser | null {
-  const index = wsIndex.get(ws);
-  if(!index) return null;
-
-  const {sessionKey, userId} = index;
-  return sessions.get(sessionKey)?.users.get(userId) ?? null;
-}
-
-export function addUser(user: ConnectedUser): void {
-  const session = getOrCreateSession(user.sessionKey);
-  session.users.set(user.userId, user);
-  wsIndex.set(user.ws, {sessionKey: user.sessionKey, userId: user.userId});
-}
-
-function _removeFromFile(session: SessionEntry, userId: string, fileId: string) {
-  const entry = session.fileViewers.get(fileId);
-  if(!entry) return;
-  
-  entry.viewers.delete(userId);
-  
-  if(entry.viewers.size == 0) {
-    session.pathToId.delete(entry.filePath); // Clean up the new map
-    session.fileViewers.delete(fileId);
-  }
-}
-
-export function removeUser(ws: WebSocket): ConnectedUser | null { 
-  const index = wsIndex.get(ws);
-  if(!index) return null;
-
-  const {sessionKey, userId} = index;
-  wsIndex.delete(ws);
-
-  const session = sessions.get(sessionKey);
-  if(!session) return null;
-
-  const user = session.users.get(userId) ?? null;
-  // After a reconnect the user belongs to the new socket and must stay.
-  if(!user || user.ws !== ws) return null;
-
-  session.openFiles.get(userId)?.forEach((fileId) => _removeFromFile(session, userId, fileId));
-  session.openFiles.delete(userId);
-
-  session.users.delete(userId);
-
-  if(session.users.size === 0) {
-    sessions.delete(sessionKey);
-  }
-  return user;
-}
-
-export function userEntersFile(
-  sessionKey: string,
-  userId: string,
-  fileId: string,
-  filePath: string
-): void {
-  const session = sessions.get(sessionKey);
-  if(!session) return;
-  
-  let entry = session.fileViewers.get(fileId);
-  if(!entry) {
-    entry = { filePath, viewers: new Set() };
-    session.fileViewers.set(fileId, entry);
-  } else if(entry.filePath !== filePath) { // file was renamed
-    session.pathToId.delete(entry.filePath);
-    entry.filePath = filePath;
-  }
-  session.pathToId.set(filePath, fileId);
-  entry.viewers.add(userId);
-
-  if(!session.openFiles.has(userId)) session.openFiles.set(userId, new Set());
-  session.openFiles.get(userId)!.add(fileId);
-}
-
-export function userLeavesFile(sessionKey:string, userId: string, fileId: string) {
-  const session = sessions.get(sessionKey);
-  if(!session) return;
-
-  _removeFromFile(session, userId, fileId);
-  session.openFiles.get(userId)?.delete(fileId);
-}
-
-export function getUser(ws : WebSocket) : ConnectedUser | null {
-  const index = wsIndex.get(ws);
-  if(!index) return null;
-
-  return (sessions.get(index.sessionKey)?.users.get(index.userId) ?? null);
-}
-
-export function getUserById(sessionKey: string, userId: string): ConnectedUser | null {
-  return sessions.get(sessionKey)?.users.get(userId) ?? null;
-}
-
-export function getSessionUsers(sessionKey: string): ConnectedUser[] {
-  const session = sessions.get(sessionKey);
-  if (!session) return [];
-  return Array.from(session.users.values());
-}
-
-export function getFileViewers(sessionKey: string, fileId: string) : ConnectedUser[] {
-  const session = sessions.get(sessionKey);
-  if (!session) return [];
-
-  const entry = session.fileViewers.get(fileId);
-  if (!entry) return [];
-
-  const result: ConnectedUser[] = [];
-  
-  entry.viewers.forEach((uid) => {
-    const user = session.users.get(uid);
-    if (user) {
-      result.push(user);
-    }
-  });
+/** Two people may have the same name: the second one becomes "name (2)". */
+function uniqueName(sessionKey: string, clientId: string, name: string): string {
+  const taken = new Set(
+    getSessionUsers(sessionKey).filter((user) => user.clientId !== clientId).map((user) => user.username)
+  );
+  let result = name;
+  for(let n = 2; taken.has(result); n++) result = `${name} (${n})`;
   return result;
 }
 
-export function getFilePath(
-  sessionKey: string,
-  fileId: string
-): string | null {
-  const raw = sessions.get(sessionKey)?.fileViewers.get(fileId)?.filePath ?? null;
-  const prefix = sessionKey + ":";
-  const path = raw?.startsWith(prefix) 
-      ? raw.slice(prefix.length) 
-      : raw ?? null;
-  return path;
+export function addUser(user: Omit<ConnectedUser, "userId">): ConnectedUser {
+  const connected: ConnectedUser = {
+    ...user,
+    userId: publicId(user.clientId),
+    username: uniqueName(user.sessionKey, user.clientId, user.username),
+  };
+  let session = sessions.get(user.sessionKey);
+  if(!session) sessions.set(user.sessionKey, session = new Map());
+  // A reconnect can arrive before the old connection is noticed to be dead.
+  const previous = session.get(user.clientId);
+  if(previous) {
+    usersBySocket.delete(previous.ws);
+    previous.ws.terminate();
+  }
+  session.set(user.clientId, connected);
+  usersBySocket.set(user.ws, connected);
+  return connected;
 }
 
-export function getUserOpenFiles(sessionKey: string, userId: string) : string[] {
-  return Array.from(sessions.get(sessionKey)?.openFiles.get(userId) ?? []);
+export function removeUser(user: ConnectedUser): void {
+  usersBySocket.delete(user.ws);
+  const session = sessions.get(user.sessionKey);
+  if(session?.get(user.clientId) !== user) return;
+  session.delete(user.clientId);
+  if(session.size === 0) sessions.delete(user.sessionKey);
 }
 
-export function isSessionEmpty(sessionKey: string): boolean {
-  const session = sessions.get(sessionKey);
-  if (!session) return true;
-  return session.users.size === 0;
+export function getUserFromWs(ws: WebSocket): ConnectedUser | null {
+  return usersBySocket.get(ws) ?? null;
 }
 
-export function getSessionCount(): number {
-  return sessions.size;
+export function getUser(sessionKey: string, clientId: string): ConnectedUser | null {
+  return sessions.get(sessionKey)?.get(clientId) ?? null;
 }
 
-export function getUserCount(sessionKey: string): number {
-  return sessions.get(sessionKey)?.users.size ?? 0;
+export function getSessionUsers(sessionKey: string): ConnectedUser[] {
+  return Array.from(sessions.get(sessionKey)?.values() ?? []);
 }
 
-// THIS IS NOW INSTANT O(1) LOOKUP
-// Clients send workspace-relative paths (e.g. "src/a.cpp"); pathToId is keyed by joinPathSessionKey(...)
-// from userEntersFile — resolve both forms.
-export function getFileIdByPath(sessionKey: string, filePath: string): string | null {
-  const session = sessions.get(sessionKey);
-  if (!session) return null;
+// -- SENDING --
 
-  return (
-    session.pathToId.get(filePath) ??
-    session.pathToId.get(joinPathSessionKey(filePath, sessionKey)) ??
-    null
-  );
+export function send(ws: WebSocket, message: OutgoingMessage): void {
+  if(ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+}
+
+export function sendError(ws: WebSocket, code: string, message: string): void {
+  send(ws, { type: "ERROR", code, message });
+}
+
+export function broadcast(users: Iterable<ConnectedUser>, message: OutgoingMessage, except?: ConnectedUser): void {
+  const data = JSON.stringify(message); // once for all receivers
+  for(const user of users) {
+    if(user !== except && user.ws.readyState === WebSocket.OPEN) user.ws.send(data);
+  }
 }

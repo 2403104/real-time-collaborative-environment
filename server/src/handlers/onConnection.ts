@@ -1,134 +1,68 @@
-import { WebSocket } from "ws";
-import { IncomingMessage } from "http";
 import { randomUUID } from "crypto";
-
-import { findOrCreateUser, addActiveUser, getWorkspaceBySessionKey, getFileTree} from '../db/operation'
-import { addUser, ConnectedUser, joinUserNameAndMachineId } from "../session/sessionManager";
-import { broadcastSessionState, broadcastTotalActiveUsers, send, sendError } from "../broadcast/index"
-
-import Session from "../models/Session"; 
+import { IncomingMessage } from "http";
+import { WebSocket } from "ws";
+import { findOrCreateUser, getWorkspaceBySessionKey } from "../db/operation";
+import Session from "../models/Session";
 import Workspace from "../models/Workspace";
-import engine from "../engine";
+import { closeFile, getFileOf, getSessionFiles } from "../session/openFiles";
+import { updatePresence } from "../session/presence";
+import { addUser, send, sendError } from "../session/sessionManager";
 
-export async function onConnection(ws: WebSocket, req: IncomingMessage) : Promise<void> {
+/** Close code for errors that will not go away by reconnecting. */
+const REFUSED = 4000;
+
+export async function onConnection(ws: WebSocket, req: IncomingMessage): Promise<void> {
+  const refuse = (code: string, message: string) => {
+    sendError(ws, code, message);
+    ws.close(REFUSED, code);
+  };
   try {
-    const url = new URL(req.url ?? "", `http://${req.headers.host}`);
-    const action = url.searchParams.get("action");
-    const machineId = url.searchParams.get("machineId");
-    const username = url.searchParams.get("username");
+    const params = new URL(req.url ?? "", "http://localhost").searchParams;
+    const action = params.get("action");
+    const machineId = params.get("machineId");
+    const clientId = params.get("clientId");
+    const username = params.get("username")?.trim().slice(0, 40);
+    const isNew = action === "new_session";
 
-    if(!action || !machineId || !username) {
-      sendError(ws, "MISSING_PARAMS", "action, machineId, and username are required");
-      ws.close();
+    if(!machineId || !clientId || !username || (!isNew && action !== "join_session")) {
+      refuse("MISSING_PARAMS", "The server needs a newer version of the extension");
       return;
     }
 
     const user = await findOrCreateUser(machineId, username);
-    
-    if(!user) {
-      sendError(ws, "USER_ERROR", "Failed to find or create user");
-      ws.close();
-      return;
-    }
-
-    const userId = user._id.toString();
-
-    let workspace;
-    let activeSessionKey; 
-
-    if(action == "new_session") {
-      const workspaceName = url.searchParams.get("workspaceName");
-      if(!workspaceName) {
-        sendError(ws, "MISSING_PARAMS", "workspaceName is required");
-        ws.close();
-        return;
-      }
-      
-      activeSessionKey = randomUUID();
-      workspace = await Workspace.create({
-        sessionKey: activeSessionKey,
-        name: workspaceName,
+    let sessionKey: string;
+    let workspaceId: string;
+    if(isNew) {
+      sessionKey = randomUUID();
+      const workspace = await Workspace.create({
+        sessionKey,
+        name: params.get("workspaceName") || "workspace",
         ownerId: user._id,
       });
-      
-      await Session.create({
-        sessionKey: activeSessionKey,
-        workspaceId: workspace._id,
-        totalUsers: [userId]
-      });
-
-      ws.send(JSON.stringify({
-        type: "NEW_SESSION_CREATED",
-        sessionKey: activeSessionKey,
-      }));
-      
-    } else if(action == "join_session") {
-      const sessionKey = url.searchParams.get("sessionKey");
-      
-      if(!sessionKey) {
-        sendError(ws, "MISSING_PARAMS", "sessionKey is required");
-        ws.close();
-        return;
-      }
-      
-      workspace = await getWorkspaceBySessionKey(sessionKey);
-      
-      if(!workspace) {
-        sendError(ws, "SESSION_NOT_FOUND", "Session not found");
-        ws.close();
-        return;
-      }
-
-      activeSessionKey = sessionKey;
-
-      const sessionBeforeUpdate = await Session.findOneAndUpdate(
-        { sessionKey },
-        { $addToSet: { totalUsers: userId } },
-        {new: false}      
-      );
-
-      send(ws, {
-        type: "JOINED_EXISTING_SESSION",
-        sessionKey: activeSessionKey
-      });
-
+      workspaceId = workspace._id.toString();
+      await Session.create({ sessionKey, workspaceId, totalUsers: [user._id] });
     } else {
-      sendError(ws, "INVALID_ACTION", "Invalid action");
-      ws.close();
-      return;
+      sessionKey = params.get("sessionKey") ?? "";
+      const workspace = await getWorkspaceBySessionKey(sessionKey);
+      if(!workspace) {
+        refuse("SESSION_NOT_FOUND", "There is no session with this key");
+        return;
+      }
+      workspaceId = workspace._id.toString();
+      await Session.updateOne({ sessionKey }, { $addToSet: { totalUsers: user._id } });
     }
+    if(ws.readyState !== WebSocket.OPEN) return;
 
-    const workspaceId = workspace._id.toString();
+    const connected = addUser({ ws, clientId, username, sessionKey, workspaceId });
+    // Left over if the previous connection of this client broke; it will open its files again.
+    const stale = getSessionFiles(sessionKey).filter((file) => getFileOf(connected, file.fileId));
+    await Promise.all(stale.map((file) => closeFile(connected, file)));
 
-    const connectedUser: ConnectedUser = {
-      ws,
-      userId, 
-      username : joinUserNameAndMachineId(username, machineId),
-      machineId,
-      sessionKey: activeSessionKey, 
-      workspaceId,
-    }
-
-    addUser(connectedUser);
-    await addActiveUser(workspaceId, userId);
-    
-    if(action == "new_session") {
-      
-      broadcastSessionState(activeSessionKey, []);
-      broadcastTotalActiveUsers(activeSessionKey);
-
-    } else if(action == "join_session") {
-
-      const fileStates = engine.getAllFileStates(activeSessionKey);
-      console.log("[Sync] File states from the server sent:", JSON.stringify(fileStates));
-      broadcastSessionState(activeSessionKey, fileStates);
-      broadcastTotalActiveUsers(activeSessionKey);
-    }
-
-    console.log(`[Connection] User ${user.username} ${action === "new_session" ? "created" : "joined"} session ${activeSessionKey}`);
-
+    send(ws, { type: "SESSION_READY", isNew, sessionKey, userId: connected.userId, username: connected.username });
+    updatePresence(sessionKey);
+    console.log(`[Connection] ${connected.username} ${isNew ? "created" : "joined"} a session`);
   } catch (err: any) {
     console.error("[Connection] Error:", err.message);
-    ws.close();
+    ws.close(1011, "Internal server error"); // the client tries again
   }
 }

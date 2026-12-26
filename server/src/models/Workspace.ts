@@ -39,6 +39,5 @@ const WorkspaceSchema = new Schema<IWorkspace>(
 );
 
 WorkspaceSchema.index({ ownerId: 1 });
-WorkspaceSchema.index({ sessionKey: 1 }); // Recommended: speeds up join_session queries
 
 export default mongoose.model<IWorkspace>("Workspace", WorkspaceSchema);

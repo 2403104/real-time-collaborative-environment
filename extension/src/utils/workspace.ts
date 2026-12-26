@@ -1,0 +1,113 @@
+// The shared folder: translating paths, reading and listing files.
+import { execFile } from "child_process";
+import { createHash } from "crypto";
+import * as fs from "fs";
+import * as path from "path";
+import * as vscode from "vscode";
+import { normalizeEol } from "../ot/textOperation";
+import { MAX_FILE_LENGTH, isSharedPath, parentPath } from "./sharedPaths";
+
+export function getWorkspaceRoot(): string | null {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  return folder?.uri.scheme === "file" ? folder.uri.fsPath : null;
+}
+
+/** Path of a file relative to the shared folder, or null if it is not shared. */
+export function toSharedPath(uri: vscode.Uri): string | null {
+  const root = getWorkspaceRoot();
+  if(!root || uri.scheme !== "file") return null;
+  const relative = path.relative(root, uri.fsPath).split(path.sep).join("/");
+  return isSharedPath(relative) ? relative : null;
+}
+
+/**
+ * Location of a shared path on this computer. Returns null for anything that would end up
+ * outside of the shared folder, also by way of a symbolic link.
+ */
+export function toAbsolutePath(sharedPath: unknown): string | null {
+  const root = getWorkspaceRoot();
+  if(!root || !isSharedPath(sharedPath)) return null;
+  const absolute = path.join(root, sharedPath);
+  try {
+    let existing = absolute;
+    while(!fs.existsSync(existing)) {
+      // A dangling link does not "exist" but would still be followed when writing.
+      if(fs.lstatSync(existing, { throwIfNoEntry: false })?.isSymbolicLink()) return null;
+      existing = path.dirname(existing);
+    }
+    const realRoot = fs.realpathSync(root);
+    const real = fs.realpathSync(existing);
+    return real === realRoot || real.startsWith(realRoot + path.sep) ? absolute : null;
+  } catch {
+    return null;
+  }
+}
+
+export function hashText(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/** Text of a file with "\n" line breaks, or null if it is missing, binary or too large to share. */
+export function readTextFile(absolutePath: string): string | null {
+  try {
+    const stat = fs.statSync(absolutePath);
+    if(!stat.isFile() || stat.size > MAX_FILE_LENGTH) return null;
+    const data = fs.readFileSync(absolutePath);
+    if(data.includes(0)) return null;
+    return normalizeEol(new TextDecoder("utf-8", { fatal: true }).decode(data));
+  } catch {
+    return null;
+  }
+}
+
+/** Files and folders below `start` (a shared path, or "" for everything). Links are not followed. */
+export async function listShared(start = ""): Promise<{ files: string[]; folders: string[] }> {
+  const root = getWorkspaceRoot();
+  const files: string[] = [];
+  const folders: string[] = [];
+  const pending = root ? [start] : [];
+  while(pending.length > 0) {
+    const folder = pending.pop()!;
+    const entries = await fs.promises.readdir(path.join(root!, folder), { withFileTypes: true }).catch(() => []);
+    for(const entry of entries) {
+      const sharedPath = folder ? `${folder}/${entry.name}` : entry.name;
+      if(!isSharedPath(sharedPath)) continue;
+      if(entry.isDirectory()) {
+        folders.push(sharedPath);
+        pending.push(sharedPath);
+      } else if(entry.isFile()) {
+        files.push(sharedPath);
+      }
+    }
+  }
+  return { files, folders };
+}
+
+/** Leaves out files excluded by .gitignore: they often contain passwords. */
+export async function withoutGitIgnored(paths: string[]): Promise<string[]> {
+  if(paths.length === 0) return paths;
+  const ignored = new Set(await listGitIgnored());
+  if(ignored.size === 0) return paths;
+  return paths.filter((sharedPath) => {
+    for(let part = sharedPath; part; part = parentPath(part)) if(ignored.has(part)) return false;
+    return true;
+  });
+}
+
+function listGitIgnored(): Promise<string[]> {
+  const root = getWorkspaceRoot();
+  return new Promise((resolve) => {
+    if(!root) return resolve([]);
+    execFile(
+      "git", ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+      { cwd: root, maxBuffer: 64 * 1024 * 1024 },
+      (error, stdout) => resolve(error ? [] : stdout.split("\0").filter(Boolean).map((name) => name.replace(/\/$/, "")))
+    );
+  });
+}
+
+export function isOpen(absolutePath: string): boolean {
+  return vscode.workspace.textDocuments.some(
+    (document) => !document.isClosed && document.uri.scheme === "file" && document.uri.fsPath === absolutePath
+  );
+}

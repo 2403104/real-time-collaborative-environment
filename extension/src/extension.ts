@@ -1,96 +1,81 @@
 import * as vscode from "vscode";
-import * as fs from "fs";
-import * as path from "path";
-
-import { initSession, setSession, clearSession } from "./utils/session";
-import { createNewSession, joinExistingSession, disconnect } from "./socket/connection";
-import { notifyLeft, showError, showWarning } from "./ui/notifications";
-import { register } from "module";
-import { registerFileTreeHandlers } from "./handlers/fileTreeHandler";
-import { authHandler } from "./handlers/authHandler";
 import { registerEditHandlers } from "./handlers/editHandler";
-import { registerStatusHandler } from "./handlers/dropDownHandler";
-
-const SYNC_FILE = ".sync.json"
-const GITIGNORE = ".gitignore";
-
-function getWorkspaceRoot(): string | null {
-  const folders = vscode.workspace.workspaceFolders;
-  if(!folders || folders.length == 0) return null;
-  return folders[0].uri.fsPath;
-}
-
-function getSyncFilePath(): string {
-  const workspaceRoot = getWorkspaceRoot();
-  if(!workspaceRoot) return "";
-  return path.join(workspaceRoot, SYNC_FILE);
-}
-
-export function readSyncJsonFile(): string | null {
-  const syncFilePath = getSyncFilePath();
-  if(!syncFilePath) return null;
-  try {
-    if(!fs.existsSync(syncFilePath)) return null;
-    const content = fs.readFileSync(syncFilePath, "utf-8");
-    const parsed = JSON.parse(content);
-    return parsed.sessionKey ?? null;
-  } catch (error) {
-    return null;
-  }
-}
-
-export function writeSyncJsonFile(sessionKey: string): void {
-  const syncFilePath = getSyncFilePath();
-  if (!syncFilePath) return;
-  try {
-    let existingData: any = {};
-    if (fs.existsSync(syncFilePath)) {
-      const content = fs.readFileSync(syncFilePath, "utf-8");
-      
-      if (content.trim() !== "") {
-        existingData = JSON.parse(content);
-      }
-    }
-    existingData.sessionKey = sessionKey;
-    const newData = JSON.stringify(existingData, null, 2);
-    fs.writeFileSync(syncFilePath, newData);
-    addToGitignore();
-
-    console.log("[Sync] .sync.json updated.");
-  } catch (err: any) {
-    console.error("[Sync] Failed to update .sync.json:", err.message);
-  }
-}
-
-function addToGitignore(): void {
-  const root = getWorkspaceRoot();
-  if(!root) return;
-  const gitignorePath = path.join(root, GITIGNORE);
-  try {
-    let content = "";
-    if (fs.existsSync(gitignorePath)) {
-      content = fs.readFileSync(gitignorePath, "utf-8");
-    }
-    const lines = content.split("\n").map((l) => l.trim());
-    if(!lines.includes(SYNC_FILE)) {
-      const entry = content.endsWith("\n") || content === "" ?
-        SYNC_FILE
-        : "\n" + SYNC_FILE;
-      fs.writeFileSync(gitignorePath, content + entry);
-      console.log("[Sync] .gitignore updated.");
-    }
-  } catch (err: any) {
-    console.error("[Sync] Failed to update .gitignore:", err.message);
-  }
-}
+import { initMirror, isKnownSession } from "./handlers/mirror";
+import { registerTreeHandlers } from "./handlers/treeHandler";
+import { readSavedKey, session } from "./session";
+import { createSession, disconnect, joinSession } from "./socket/connection";
+import { registerPeople } from "./ui/people";
+import { getWorkspaceRoot, listShared } from "./utils/workspace";
 
 export function activate(context: vscode.ExtensionContext): void {
-  // Fix the bug , when the user reconnects the session
-  initSession();
-  authHandler(context);
-  registerFileTreeHandlers(context);
+  initMirror(context);
+  registerPeople(context);
+  registerTreeHandlers(context);
   registerEditHandlers(context);
-  registerStatusHandler(context);
+  context.subscriptions.push(
+    vscode.commands.registerCommand("sync.newSession", newSession),
+    vscode.commands.registerCommand("sync.joinSession", askAndJoin),
+    vscode.commands.registerCommand("sync.leaveSession", leaveSession),
+    vscode.commands.registerCommand("sync.copySessionKey", copySessionKey)
+  );
 }
 
-export function deactivate(): void {}
+export function deactivate(): void {
+  disconnect();
+}
+
+function hasFolder(): boolean {
+  if(getWorkspaceRoot()) return true;
+  vscode.window.showErrorMessage("Sync: Please open a folder first.");
+  return false;
+}
+
+function newSession(): void {
+  if(hasFolder()) createSession(vscode.workspace.workspaceFolders![0].name);
+}
+
+async function askAndJoin(): Promise<void> {
+  if(!hasFolder()) return;
+  const input = await vscode.window.showInputBox({
+    prompt: "Enter the session key",
+    placeHolder: "e.g. 550e8400-e29b-41d4-a716-446655440000",
+    value: readSavedKey(),
+    ignoreFocusOut: true,
+  });
+  const sessionKey = input?.trim();
+  if(!sessionKey || (!isKnownSession(sessionKey) && !await confirmReplacing())) return;
+  joinSession(sessionKey);
+}
+
+/** Joining makes the folder the same as the session, so ask if there is something in it. */
+async function confirmReplacing(): Promise<boolean> {
+  const { files } = await listShared();
+  if(files.length === 0) return true;
+  const choice = await vscode.window.showWarningMessage(
+    `This folder contains ${files.length === 1 ? "a file" : `${files.length} files`}. Join the session here?`,
+    {
+      modal: true,
+      detail: "The folder will get the content of the session. Your files that are different or not part of the session are moved to the folder .sync-backup.",
+    },
+    "Join"
+  );
+  return choice === "Join";
+}
+
+function leaveSession(): void {
+  if(!session.key) {
+    vscode.window.showInformationMessage("Sync: You are not in a session.");
+    return;
+  }
+  disconnect();
+  vscode.window.showInformationMessage("Sync: You left the session.");
+}
+
+async function copySessionKey(): Promise<void> {
+  if(!session.key) {
+    vscode.window.showInformationMessage("Sync: You are not in a session.");
+    return;
+  }
+  await vscode.env.clipboard.writeText(session.key);
+  vscode.window.setStatusBarMessage("$(check) Session key copied", 3000);
+}

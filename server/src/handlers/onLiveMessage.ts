@@ -1,99 +1,43 @@
-import { ConnectedUser } from "../session/sessionManager";
-import { sendError } from "../broadcast";
+import { withTreeLock } from "../db/operation";
+import { ConnectedUser, sendError } from "../session/sessionManager";
+import { handleCursor, handleFileClose, handleFileEdit, handleFileOpen } from "./fileMessages";
+import { handleCreate, handleDelete, handleRename, handleSyncRequest } from "./treeMessages";
 
-import { handleFileCreate } from "./messages/handleFileCreate";
-import { handleFileDelete } from "./messages/handleFileDelete";
-import { handleFileEdit } from "./messages/handleFileEdit";
-import { handleFileMove } from "./messages/handleFileMove";
-import { handleFileRename } from "./messages/handleFileRename";
-import { handleOpenFile } from "./messages/handleOpenFile";
-import { handleCloseFile } from "./messages/handleCloseFile";
+type Handler = (user: ConnectedUser, message: any) => Promise<void> | void;
 
-import { handleDirCreate } from "./messages/handleDirCreate";
-import { handleDirDelete } from "./messages/handleDirDelete";
-import { handleDirMove } from "./messages/handleDirMove";
-import { handleDirRename } from "./messages/handleDirRename";
+/** Two users changing the tree at the same time must not get in each other's way. */
+function exclusive(handler: Handler): Handler {
+  return (user, message) => withTreeLock(user.workspaceId, async () => handler(user, message));
+}
 
-import { handleStartModifying } from "./messages/handleStartModifying";
-import { handleStopModifying } from "./messages/handleStopModifying";
+const handlers = new Map<unknown, Handler>(Object.entries({
+  SYNC_REQUEST: exclusive(handleSyncRequest),
+  CREATE: exclusive(handleCreate),
+  DELETE: exclusive(handleDelete),
+  RENAME: exclusive(handleRename),
+  FILE_OPEN: handleFileOpen,
+  FILE_CLOSE: handleFileClose,
+  FILE_EDIT: handleFileEdit,
+  CURSOR: handleCursor,
+}));
 
-import engine from "../engine";
-
-export async function onLiveMessage(user: ConnectedUser, rawData: any) :  Promise<void> {
-  let message;
+export async function onLiveMessage(user: ConnectedUser, data: Buffer): Promise<void> {
+  let message: any;
   try {
-    const dataStr = rawData instanceof Buffer ? rawData.toString() : rawData;
-    const jsonStr = typeof dataStr === "string" ? dataStr: JSON.stringify(dataStr);
-    message = JSON.parse(jsonStr);
-  } catch (err: any) {
-    console.error(`[onLiveMessage] Failed to parse JSON from user ${user.sessionKey}`);
+    message = JSON.parse(data.toString());
+  } catch {
     sendError(user.ws, "INVALID_JSON", "Message payload must be valid JSON");
     return;
   }
-  if(!message || !message.type) {
-    sendError(user.ws, "MISSING_TYPE", "Message must include a 'type' field");
+  const handler = handlers.get(message?.type);
+  if(!handler) {
+    sendError(user.ws, "UNKNOWN_TYPE", "The server does not know this message. Update the server and the extension.");
     return;
   }
   try {
-    const fileStates = engine.getAllFileStates(user.sessionKey);
-    switch(message.type){
-      // File Operations
-      case "FILE_CREATE":
-        await handleFileCreate(user, message);
-        break;
-      case "FILE_DELETE":
-        await handleFileDelete(user, message);
-        break;
-      case "FILE_MOVE":
-        await handleFileMove(user, message);
-        break;
-      case "FILE_RENAME":
-        await handleFileRename(user, message);
-        break;
-
-      // Directory Operations
-      case "DIR_CREATE":
-        await handleDirCreate(user, message);
-        break;
-      case "DIR_DELETE":
-        await handleDirDelete(user, message);
-        break;
-      case "DIR_MOVE":
-        await handleDirMove(user, message);
-        break;
-      case "DIR_RENAME":
-        await handleDirRename(user, message);
-        break;
-
-      // Collaborative or Editing Operatins
-      case "FILE_OPEN":
-        await handleOpenFile(user, message);
-        break;
-      case "FILE_CLOSE":
-        await handleCloseFile(user, message);
-        break;
-      case "FILE_EDIT": // (Handling both just in case frontend sends TEXT_EDIT)
-        await handleFileEdit(user, message);
-        break;
-
-      // Unknown Operations
-      default:
-        console.warn(`[onLiveMessage] Unknown message type received: ${message.type}`);
-        sendError(
-          user.ws,
-          "UNKNOWN_TYPE",
-          `Server does not recognize message type: ${message.type}`
-        );
-        break;
-    }
-    
+    await handler(user, message);
   } catch (err: any) {
-    console.error(`[onLiveMessage] Unhandled error processing ${message.type}:`, err);
-    sendError(
-      user.ws,
-      "SERVER_ERROR",
-      `An internal server error occurred while processing ${message.type}`
-    );
-    return;
+    console.error(`[Server] Could not process ${message.type} from ${user.username}:`, err);
+    sendError(user.ws, "SERVER_ERROR", `The server could not process ${message.type}`);
   }
 }

@@ -3,41 +3,56 @@
   "displayName": "SyncStream Collab",
   "description": "Real-time collaborative editing extension",
   "publisher": "ankit",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ankit/sync-extension"
+    "url": "https://github.com/2403104/real-time-collaborative-environment"
   },
   "engines": { "vscode": "^1.85.0" },
-  "activationEvents": ["*"],
+  "activationEvents": ["onStartupFinished"],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
-      {
-        "command": "sync.newSession",
-        "title": "Sync: New Session"
-      },
-      {
-        "command": "sync.joinSession",
-        "title": "Sync: Join Existing Session"
-      },
-      {
-        "command": "sync.leaveSession",
-        "title": "Sync: Leave Session"
-      },
-      {
-        "command": "myExtension.showFileViewersDropdown",
-        "title": "Show File Viewers Dropdown"
+      { "command": "sync.newSession", "title": "New Session", "category": "Sync" },
+      { "command": "sync.joinSession", "title": "Join Existing Session", "category": "Sync" },
+      { "command": "sync.leaveSession", "title": "Leave Session", "category": "Sync" },
+      { "command": "sync.copySessionKey", "title": "Copy Session Key", "category": "Sync" },
+      { "command": "sync.showPeople", "title": "Show People", "category": "Sync" },
+      { "command": "sync.undo", "title": "Undo My Last Edit", "category": "Sync", "enablement": "sync.isShared" },
+      { "command": "sync.redo", "title": "Redo My Last Edit", "category": "Sync", "enablement": "sync.isShared" }
+    ],
+    "keybindings": [
+      { "command": "sync.undo", "key": "ctrl+z", "mac": "cmd+z", "when": "sync.isShared && editorTextFocus && !editorReadonly" },
+      { "command": "sync.redo", "key": "ctrl+shift+z", "mac": "cmd+shift+z", "when": "sync.isShared && editorTextFocus && !editorReadonly" },
+      { "command": "sync.redo", "key": "ctrl+y", "when": "sync.isShared && editorTextFocus && !editorReadonly" }
+    ],
+    "configuration": {
+      "title": "SyncStream Collab",
+      "properties": {
+        "sync.serverUrl": {
+          "type": "string",
+          "default": "ws://localhost:8080",
+          "scope": "machine",
+          "markdownDescription": "Address of the sync server. Use `ws://<ip>:8080` for a server in your local network and `wss://...` (encrypted) over the internet."
+        },
+        "sync.username": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Name shown to other people. Empty: the name of your user account."
+        }
       }
-    ]
+    }
   },
   "scripts": {
-    "build": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "clean": "node -e \"fs.rmSync('out', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "npm run build && npx @vscode/vsce package --skip-license"
   },
   "devDependencies": {
-    "@types/vscode": "^1.85.0",
     "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
     "@types/ws": "^8.5.0",
     "typescript": "^5.3.0"
   },

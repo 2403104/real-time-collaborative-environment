@@ -35,7 +35,6 @@ const SessionSchema = new Schema<ISession>(
   }
 );
 
-SessionSchema.index({ sessionKey: 1 }); 
 SessionSchema.index({ workspaceId: 1 });
 
 export default mongoose.model<ISession>("Session", SessionSchema);

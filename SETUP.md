@@ -1,132 +1,82 @@
-SYNC PROJECT - SETUP GUIDE
-==========================
+# Setup
 
-PREREQUISITES
--------------
-- Node.js (v18+)
+You need:
+
+- Node.js 20.19 or newer
 - VS Code
-- MongoDB: already configured in .env (Atlas)
-- C++ compiler, make and Python 3 (needed once to build the engine)
+- a MongoDB database, for example a free one from MongoDB Atlas
+- a C++ compiler, `make` and Python 3 (to build the engine)
 
+## 1. Install the server
 
-STEP 1 - Install Server Dependencies
--------------------------------------
-    cd sync-project/server(go to server directory)
-    npm install
+```bash
+cd server
+npm install
+npm run build:engine
+```
 
-Then build the C++ engine (again after every change in cpp-engine/src):
-    cd cpp-engine
-    npm install
-    npx node-gyp rebuild
+Run `npm run build:engine` again after every change in `server/cpp-engine/src`.
 
+## 2. Configure it
 
-STEP 2 - Environment File (create .env file and put the content given below )
---------------------------
-The server/.env file should contain:
-    PORT=8080
-    NODE_ENV=development
+Create the file `server/.env`:
 
-    MONGO_URI=mongodb+srv://<user>:<password>@<your-cluster>/syncdb?retryWrites=true&w=majority
+```
+PORT=8080
+MONGO_URI=mongodb+srv://<user>:<password>@<your-cluster>/syncdb?retryWrites=true&w=majority
+```
 
-    REDIS_HOST=127.0.0.1
-    REDIS_PORT=6379
+**Never put the real password in a file that is committed.** Git ignores `.env`.
 
-    ENGINE_PATH=../../cpp-engine/build/Release/engine.node
-    REDIS_SNAPSHOT_INTERVAL=6000
-    MONGO_SAVE_INTERVAL=3000
+## 3. Start it
 
-Note: the compiled engine is not part of the repository, see STEP 1.
+```bash
+npm run dev
+```
 
+You should see:
 
-STEP 3 - Start the Server
---------------------------
-    cd sync-project/server
-    npm run dev
+```
+[MongoDB] Connected.
+[Server] Listening on ws://localhost:8080
+```
 
-Expected output:
-    [MongoDB] Connected.
-    [Server] Listening on port 8080
-    [Server] Live WS endpoint: ws://localhost:8080/live
-    [Server] Sync WS endpoint: ws://localhost:8080/sync
+If MongoDB cannot connect, check in Atlas under **Network Access** that your IP address is allowed.
 
+## 4. Install the extension
 
-STEP 4 - Install the VS Code Extension
-----------------------------------------
-Build the .vsix file first (it is not part of the repository):
-    cd sync-project/extension
-    npm install
-    npm run build
-    npx @vscode/vsce package --allow-missing-repository --skip-license
+```bash
+cd extension
+npm install
+npm run package
+code --install-extension sync-extension-0.1.0.vsix --force
+```
 
-Option A (terminal):
-    code --install-extension sync-project/extension/sync-extension-0.0.1.vsix
+Then run **Developer: Reload Window** (`Ctrl+Shift+P`) in every open VS Code window.
 
-Option B (manual):
-    1. Open VS Code
-    2. Ctrl+Shift+P -> "Extensions: Install from VSIX..."
-    3. Select the .vsix file from the extension directory
+The extension does not run in Restricted Mode. If the Sync commands are missing, run **Workspaces: Manage Workspace Trust** and trust the folder.
 
+## 5. Try it on one computer
 
-STEP 5 - Reload VS Code
-------------------------
-    Ctrl+Shift+P -> "Developer: Reload Window"
+1. Open a project folder and run **Sync: New Session**. Copy the session key from the message, or later with **Sync: Copy Session Key**.
+2. Open an empty folder in a second window (**File > New Window**), run **Sync: Join Existing Session** and paste the key.
+3. Open the same file in both windows and type.
 
-Installation complete.
+Every window is a user of its own, so you can open as many as you like.
 
-**
-If you want to make changes in extension, then after making changes , save the changed file.
-Uninstall previous extension first (from extension tab)
+## Using several computers
 
-run the commnad: 
-  code --uninstall-extension ankit.sync-extension
-  npm run build
-  vsce package
-  code --install-extension sync-extension-0.0.1.vsix
+**In the same network:** find the IP address of the computer with the server (`hostname -I` on Linux) and allow port 8080 in its firewall. On the other computers, set `sync.serverUrl` in the VS Code settings to `ws://<ip address>:8080`.
 
-This is install in the system you are working on. 
-To install globally install from vsix tab.
-**
+**Over the internet:** use an encrypted connection, because the session key and all files go through it. Either put the server behind a reverse proxy with HTTPS (Caddy, nginx) or a hosting service that offers it, or give the server a certificate in `server/.env`:
 
+```
+TLS_CERT=/path/to/fullchain.pem
+TLS_KEY=/path/to/privkey.pem
+```
 
+Then set `sync.serverUrl` to `wss://<your domain>`, with `:<port>` if it is not 443.
 
-TESTING THE Project
-----------------------
+## Updating
 
-1. Open two separate VS Code windows
-   (File -> New Window, not split editor in the same window)
-
-
-2. In the FIRST window:
-   - Press Ctrl+Shift+P
-   - Type and run: Sync: New Session
-   - Two files will be created automatically:
-       .gitignore
-       .sync.json
-   - Open .sync.json and copy the sessionKey value
-
-
-3. In the SECOND window:
-   - Press Ctrl+Shift+P
-   - Type and run: Sync: Join Existing Session
-   - Paste the sessionKey you copied
-
-
-4. Start editing in either window and observe changes syncing live.
-
-You can repeat this with as many VS Code windows as you want —
-each one just needs to join with the same session key.
-
-
-IMPORTANT
-----------
-Server and extension have to be the same version. After an update, rebuild the
-engine, restart the server and reinstall the extension in every VS Code.
-
-Joining a session deletes files in the opened folder that are not part of the
-session. Join from an empty folder.
-
-
-Thank you!
-
-
-
+The server and all extensions need the same version. After an update, repeat steps 1, 3 and 4.

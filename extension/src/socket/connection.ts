@@ -1,140 +1,133 @@
-import * as vscode from "vscode";
 import WebSocket from "ws";
-import config from "../config";
-import { getSession } from "../utils/session";
+import * as vscode from "vscode";
 import { pauseEditSync, stopEditSync } from "../handlers/editHandler";
-import { routeMessage } from "./eventEmitter";
-import { notifyConnecting, notifyReconnectFailed, notifyConnected, showMessage } from "../ui/notifications";
+import { storeNow } from "../handlers/mirror";
+import { clientId, getConfiguredUsername, getServerUrl, session } from "../session";
+import { clearPeople, showConnectionState } from "../ui/people";
+import { handleMessage } from "./messages";
 
-let ws: WebSocket | null = null;
+const MAX_RECONNECT_ATTEMPTS = 20;
+const MAX_RECONNECT_DELAY = 30_000;
+/** The server pings every 30 seconds. Without any sign of life the connection is dead. */
+const SILENCE_TIMEOUT = 75_000;
 
+let socket: WebSocket | null = null;
+/** True once the server has accepted us into the session. */
+let joined = false;
 let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 8;
-
 let reconnectTimer: NodeJS.Timeout | null = null;
 
-function getLiveUrl(query: string): string {
-  return `${config.server.url}/live${query}`;
+export function createSession(workspaceName: string): void {
+  disconnect();
+  connect({ action: "new_session", workspaceName });
 }
 
-export function createNewSession(workspaceName: string): void {
-  const session = getSession();
-  
-  notifyConnecting("Creating new session...");
-  
-  const url = getLiveUrl(
-    `?action=new_session` + 
-    `&username=${encodeURIComponent(session.username)}` + 
-    `&machineId=${encodeURIComponent(session.machineId)}` +
-    `&workspaceName=${encodeURIComponent(workspaceName)}`
-  );
-    
-  _createConnection(url, "new_session");
+export function joinSession(sessionKey: string): void {
+  disconnect();
+  connect({ action: "join_session", sessionKey });
 }
 
-export function joinExistingSession(sessionKey: string): void {
-  const session = getSession();
-  
-  notifyConnecting(`Joining session ${sessionKey}...`);
-  
-  const url = getLiveUrl(
-    `?action=join_session` + 
-    `&username=${encodeURIComponent(session.username)}` + 
-    `&machineId=${encodeURIComponent(session.machineId)}` +
-    `&sessionKey=${encodeURIComponent(sessionKey)}`
-  );
-    
-  _createConnection(url, "join_session");
-}
-
-function _createConnection(url: string, action: string): void {
-  if (ws) {
-    ws.close(1000);
-    ws = null;
-  }
-  
-  pauseEditSync();
-  const socket = new WebSocket(url);
-  ws = socket;
-  
-  socket.on("open", () => {
-    reconnectAttempts = 0;
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    notifyConnected(action);
+function connect(parameters: Record<string, string>): void {
+  const query = new URLSearchParams({
+    ...parameters,
+    clientId,
+    machineId: vscode.env.machineId,
+    username: getConfiguredUsername(),
   });
-  
-  socket.on("message",async (data) => {
-    if (socket !== ws) return; // replaced by a newer connection
-    console.log(`[Extension Debug ] ${data}`)
-    try {
-      const message = JSON.parse(data.toString());
-      console.log(`[Debug ] : ${message}`);
-      try {
-        await routeMessage(message);
-      } catch (err: any) {
-        console.error("[Sync] Failed to handle message:", message?.type, err?.message ?? err);
-      }
-    } catch (err: any) {
-      console.error("[Sync] Failed to parse message:", data.toString());
-    }
-  });
-  
-  socket.on("close", (code: number) => {
-    console.warn(`[Sync] Connection closed. Code: ${code}`);
-    if (socket !== ws) return;
-    ws = null;
-    pauseEditSync();
-    if (code !== 1000) {
-      _scheduleReconnect();
-    }
-  });
-  
-  socket.on("error", (err: Error) => {
-    console.error("[Sync] WebSocket error:", err.message);
-  });
-}
-
-function _scheduleReconnect(): void {
-  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-    notifyReconnectFailed();
+  const serverUrl = getServerUrl();
+  let current: WebSocket;
+  try {
+    current = new WebSocket(`${serverUrl}/live?${query}`);
+  } catch (err: any) {
+    vscode.window.showErrorMessage(`Sync: "${serverUrl}" is not a valid server address (setting sync.serverUrl).`);
     return;
   }
-  
-  const delayMs = Math.min(1000 * Math.pow(2, reconnectAttempts), 60000);
-  reconnectAttempts++;
-  
-  reconnectTimer = setTimeout(() => {
-    const key = getSession().sessionKey;
-    if (key) {
-      joinExistingSession(key);
+  socket = current;
+  showConnectionState(session.key ? "reconnecting" : "connecting");
+
+  let silence: NodeJS.Timeout | undefined;
+  const heard = () => {
+    clearTimeout(silence);
+    silence = setTimeout(() => current.terminate(), SILENCE_TIMEOUT);
+  };
+  heard();
+
+  current.on("ping", heard);
+  current.on("message", (data) => {
+    heard();
+    if(current !== socket) return; // replaced by a newer connection
+    let message: any;
+    try {
+      message = JSON.parse(data.toString());
+    } catch {
+      console.error("[Sync] Received an invalid message");
+      return;
     }
-  }, delayMs);
+    if(message.type === "SESSION_READY") {
+      joined = true;
+      reconnectAttempts = 0;
+      showConnectionState("connected");
+    }
+    handleMessage(message, () => current === socket);
+  });
+  current.on("error", (err) => console.warn("[Sync] Connection error:", err.message)); // "close" follows
+  current.on("close", (code) => {
+    clearTimeout(silence);
+    if(current !== socket) return;
+    socket = null;
+    joined = false;
+    pauseEditSync();
+    clearPeople();
+    // Codes from 4000 are refusals by our server; it has sent an ERROR with the reason.
+    if(session.key && code < 4000) {
+      scheduleReconnect();
+      return;
+    }
+    showConnectionState("offline");
+    if(code < 4000) {
+      vscode.window.showErrorMessage(`Sync: Cannot reach the server at ${serverUrl}. Is it running? (setting sync.serverUrl)`);
+    }
+  });
 }
 
-export function send(message: object): void { // will be used this to send to the server
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(message));
-  } else {
-    console.warn("[Sync] Cannot send — not connected.");
+function scheduleReconnect(): void {
+  if(reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    showConnectionState("offline");
+    vscode.window.showErrorMessage("Sync: Lost the connection to the server.", "Reconnect").then((choice) => {
+      if(choice && session.key && !socket) {
+        reconnectAttempts = 0;
+        connect({ action: "join_session", sessionKey: session.key });
+      }
+    });
+    return;
   }
+  showConnectionState("reconnecting");
+  const delay = Math.min(1000 * 2 ** reconnectAttempts, MAX_RECONNECT_DELAY);
+  reconnectAttempts++;
+  reconnectTimer = setTimeout(() => connect({ action: "join_session", sessionKey: session.key }), delay);
 }
 
+/** Leaves the current session, if there is one. */
 export function disconnect(): void {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  if (ws) {
-    ws.close(1000);
-    ws = null;
-  }
+  if(reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  reconnectAttempts = 0;
+  const current = socket;
+  socket = null;
+  joined = false;
+  current?.close(1000);
+  storeNow();
+  session.key = "";
   stopEditSync();
-  showMessage("Sync: Disconnected from server.");
+  clearPeople();
+  showConnectionState("offline");
 }
 
-export function isConnected(): boolean {
-  return ws !== null && ws.readyState === WebSocket.OPEN;
+/** Whether messages can be sent. */
+export function isReady(): boolean {
+  return joined && socket?.readyState === WebSocket.OPEN;
+}
+
+export function send(message: object): void {
+  if(isReady()) socket!.send(JSON.stringify(message));
 }

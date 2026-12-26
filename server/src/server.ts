@@ -1,105 +1,92 @@
-import http from "http"
-import express from "express"
-import {WebSocketServer, WebSocket} from "ws"
+import fs from "fs";
+import http from "http";
+import https from "https";
+import express from "express";
+import { WebSocket, WebSocketServer } from "ws";
 
-import { onConnection } from "./handlers/onConnection"
-import { onDisconnect } from "./handlers/onDisconnect"
-import { onLiveMessage } from "./handlers/onLiveMessage"
+import config from "./config";
+import { connectMongo, disconnectMongo } from "./db/mongo";
+import { onConnection } from "./handlers/onConnection";
+import { onDisconnect } from "./handlers/onDisconnect";
+import { onLiveMessage } from "./handlers/onLiveMessage";
+import { saveAll } from "./session/openFiles";
+import { getUserFromWs } from "./session/sessionManager";
 
-import { getUserFromWs } from "./session/sessionManager"
-import { connectMongo } from "./db/mongo"
-// import { connectRedis } from "./db/redis"
-import { handleWsSyncRequest } from "./handlers/syncHandler"
-import { flushAll } from "./timers/dirtyTracker"
+const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
+const HEARTBEAT_INTERVAL = 30_000; // ms
 
-const PORT = process.env.PORT || 8080;
 const app = express();
-
 app.get("/health", (req, res) => {
   res.status(200).send("OK");
-})
+});
 
-const server = http.createServer(app);
-const liveWss = new WebSocketServer({ noServer: true, perMessageDeflate: false});
-const syncWss = new WebSocketServer({ noServer: true, perMessageDeflate: false});
+const { tlsCert, tlsKey } = config.server;
+const server = tlsCert && tlsKey
+  ? https.createServer({ cert: fs.readFileSync(tlsCert), key: fs.readFileSync(tlsKey) }, app)
+  : http.createServer(app);
 
-server.on("upgrade", (req, socket, head) => {
-  const pathname = req.url ? req.url.split('?')[0] : "";
-  console.log("[Upgrade] pathname:", req.url?.split('?')[0]);
-  if(pathname === "/live") {
-    liveWss.handleUpgrade(req, socket, head, (ws) => {
-      liveWss.emit("connection", ws, req);
-    });
-  } else if(pathname === "/sync") {
-    syncWss.handleUpgrade(req, socket, head, (ws) => {
-      syncWss.emit("connection", ws, req);
-    });
-  } else {
-    socket.destroy();
-  }
-})
+const wss = new WebSocketServer({ server, path: "/live", perMessageDeflate: false, maxPayload: MAX_MESSAGE_BYTES });
+const alive = new WeakSet<WebSocket>();
+let isShuttingDown = false;
 
-liveWss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
+wss.on("connection", (ws, req) => {
   // Everything of one connection runs strictly one after the other. Otherwise an edit could
   // overtake the FILE_OPEN before it, and messages sent during onConnection would get lost.
   let queue: Promise<void> = onConnection(ws, req);
   const enqueue = (task: () => Promise<void>) => {
     queue = queue.then(task).catch((err: any) => {
-      console.error("[Server] Error while handling connection:", err);
+      console.error("[Server] Error while handling a connection:", err);
     });
   };
 
-  ws.on("message", (data: any) => enqueue(async () => {
-    const connectedUser = getUserFromWs(ws);
-    if(connectedUser) {
-      await onLiveMessage(connectedUser, data);
-    } else {
-      console.warn("[Server] Received message from an unregistered socket.");
-    }
+  alive.add(ws);
+  ws.on("pong", () => alive.add(ws));
+  ws.on("message", (data) => enqueue(async () => {
+    const user = getUserFromWs(ws);
+    // Not confirmed anymore, so the client sends it again after reconnecting.
+    if(user && !isShuttingDown) await onLiveMessage(user, data as Buffer);
   }));
   ws.on("close", () => enqueue(() => onDisconnect(ws)));
   ws.on("error", (err) => console.warn("[Server] Socket error:", err.message)); // "close" follows
 });
 
-syncWss.on("connection", (ws: WebSocket) => {
-  console.log("[Sync WS] Client connected to /sync endpoint");
-
-  ws.on("message", async(data: any) => {
-    try {
-      const message = JSON.parse(data.toString());
-      if(message.type === "SYNC_REQUEST") {
-        await handleWsSyncRequest(ws, message);
-      }
-    } catch (err) {
-      console.error("[Sync WS] Error processing sync message:", err);
+// Connections that broke without a close message would otherwise stay in the user list.
+setInterval(() => {
+  for(const ws of wss.clients) {
+    if(!alive.has(ws)) {
+      ws.terminate();
+      continue;
     }
-  });
-});
-
-async function bootstrap(): Promise<void>  {
-  await connectMongo();
-  // await connectRedis();
-  // server.listen(PORT, () => {
-  //   console.log(`[Server] Listening on port ${PORT}`);
-  // });
-  server.listen({ port: Number(PORT), host: '0.0.0.0' }, () => {
-    console.log(`[Server] Listening on port ${PORT}`);
-    console.log(`[Server] Live WS endpoint: ws://localhost:${PORT}/live`);
-    console.log(`[Server] Sync WS endpoint: ws://localhost:${PORT}/sync`);
-  });
-  const shutdown = async (signal : string) => {
-    console.log(`[Server] ${signal} — shutting down...`);
-    liveWss.close();
-    syncWss.close();
-    server.close();
-    await flushAll();
-    process.exit(0);
+    alive.delete(ws);
+    ws.ping();
   }
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT",  () => shutdown("SIGINT"));
+}, HEARTBEAT_INTERVAL).unref();
+
+async function shutdown(signal: string): Promise<void> {
+  console.log(`[Server] ${signal} - saving open files and shutting down...`);
+  isShuttingDown = true;
+  wss.close();
+  server.close();
+  await saveAll();
+  await disconnectMongo();
+  process.exit(0);
+}
+
+async function bootstrap(): Promise<void> {
+  await connectMongo();
+  const { host, port } = config.server;
+  server.on("error", (err) => {
+    console.error("[Server] Could not start:", err.message);
+    process.exit(1);
+  });
+  server.listen({ port, host }, () => {
+    console.log(`[Server] Listening on ${tlsCert && tlsKey ? "wss" : "ws"}://localhost:${port}`);
+  });
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 }
 
 bootstrap().catch((err) => {
   console.error("[Server] Bootstrap failed:", err.message);
   process.exit(1);
-})
+});
