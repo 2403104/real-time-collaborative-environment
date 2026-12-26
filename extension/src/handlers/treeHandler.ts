@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import { session } from "../session";
 import { isReady, sendSync } from "../socket/connection";
 import { requestCheck } from "../socket/messages";
+import { showFileProgress, showInfo } from "../ui/notifications";
 import { hashText, listShared, readTextFile, toAbsolutePath, toSharedPath, withoutGitIgnored } from "../utils/workspace";
 import { beginMove, endMove, forgetFiles } from "./editHandler";
 import * as mirror from "./mirror";
@@ -153,17 +154,20 @@ export async function shareFolder(): Promise<void> {
   const folders = await withoutGitIgnored(all.folders);
   if(paths.length === 0 && folders.length === 0) return;
   if(!await confirmSharing(paths.length)) return;
-  await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: `Sync: Sharing ${paths.length} files` },
-    async (progress) => {
-      const skipped = await sendFiles(paths, folders, (count) => {
-        progress.report({ increment: (count / Math.max(1, paths.length)) * 100 });
-      });
-      if(skipped > 0) {
-        vscode.window.showInformationMessage(`Sync: ${skipped} files are binary or larger than 2 MB and are not shared.`);
-      }
-    }
-  );
+  const sessionKey = session.key;
+  const progress = showFileProgress("Sharing the workspace", paths.length);
+  try {
+    const skipped = await sendFiles(paths, folders, progress.add);
+    if(session.key !== sessionKey) return;
+    const reason = skipped > 0 ? ` ${countFiles(skipped)} not shared: binary or larger than 2 MB.` : "";
+    showInfo(`Workspace synced: ${countFiles(paths.length - skipped)} shared.${reason}`);
+  } finally {
+    progress.close();
+  }
+}
+
+export function countFiles(count: number): string {
+  return count === 1 ? "1 file" : `${count} files`;
 }
 
 /** Asks the server for everything that is missing or different here. */

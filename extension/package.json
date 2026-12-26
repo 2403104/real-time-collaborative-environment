@@ -3,7 +3,7 @@
   "displayName": "SyncStream Collab",
   "description": "Real-time collaborative editing extension",
   "publisher": "ankit",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "repository": {
     "type": "git",
     "url": "https://github.com/2403104/real-time-collaborative-environment"

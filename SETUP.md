@@ -51,7 +51,7 @@ If MongoDB cannot connect, check in Atlas under **Network Access** that your IP 
 cd extension
 npm install
 npm run package
-code --install-extension sync-extension-0.3.0.vsix --force
+code --install-extension sync-extension-0.3.1.vsix --force
 ```
 
 Then run **Developer: Reload Window** (`Ctrl+Shift+P`) in every open VS Code window.

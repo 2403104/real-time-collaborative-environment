@@ -19,6 +19,8 @@ Edit the same project together in VS Code, in real time. One person starts a ses
 1. Open a folder and run **Sync: New Session** (`Ctrl+Shift+P`). Copy the session key.
 2. In another window, or on another computer, open an empty folder, run **Sync: Join Existing Session** and paste the key.
 
+Pop-ups show the progress of a transfer, for example `45% (9 / 20 files)`, and tell you when you are connected or disconnected. While the connection is lost, they count down to the next attempt; the time between attempts doubles from 1 to 30 seconds.
+
 The status bar shows who is there, for example `4 | ✎ 1 | 👁 2`: four people connected, one editing and two viewing the file you have open. Click it for the list of names; select a person to go to their cursor.
 
 | Command | |

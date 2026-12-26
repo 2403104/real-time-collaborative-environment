@@ -11,8 +11,9 @@ import { pauseEditSync, stopEditSync } from "../handlers/editHandler";
 import { storeNow } from "../handlers/mirror";
 import { clearOutbox } from "../handlers/outbox";
 import { clientId, getConfiguredUsername, getServerUrl, session } from "../session";
+import { hideConnecting, hideRetry, showConnecting, showInfo, showRetry } from "../ui/notifications";
 import { clearPeople, showConnectionState } from "../ui/people";
-import { handleLiveMessage, handleSyncMessage } from "./messages";
+import { cancelTransfer, handleLiveMessage, handleSyncMessage } from "./messages";
 
 /** Has to be the same as PROTOCOL_VERSION of the server. */
 const PROTOCOL_VERSION = "3";
@@ -20,6 +21,9 @@ const MAX_RECONNECT_ATTEMPTS = 20;
 const MAX_RECONNECT_DELAY = 30_000;
 /** The server pings every 30 seconds. Without any sign of life a connection is dead. */
 const SILENCE_TIMEOUT = 75_000;
+
+const LIVE_LOST = "Disconnected from the server. Your edits are sent when the connection is back.";
+const SYNC_LOST = "The connection for files was lost. Typing still works.";
 
 let live: WebSocket | null = null;
 /** True once the server has accepted us into the session. */
@@ -94,6 +98,8 @@ function connectLive(parameters: Record<string, string>): void {
           joined = true;
           liveAttempts = 0;
           showConnectionState("connected");
+          hideConnecting();
+          if(hideRetry(LIVE_LOST)) showInfo("Connected again.");
         }
         handleLiveMessage(message);
         if(message.type === "SESSION_READY") connectSync();
@@ -107,12 +113,15 @@ function connectLive(parameters: Record<string, string>): void {
     return;
   }
   showConnectionState(session.key ? "reconnecting" : "connecting");
+  if(!session.key) showConnecting(getServerUrl());
 }
 
 function handleLiveClosed(code: number): void {
   live = null;
   joined = false;
   closeSync();
+  hideRetry(SYNC_LOST);
+  hideConnecting();
   pauseEditSync();
   clearPeople();
   // Codes from 4000 are refusals by our server; it has sent an ERROR with the reason.
@@ -120,6 +129,7 @@ function handleLiveClosed(code: number): void {
     reconnectLive();
     return;
   }
+  hideRetry(LIVE_LOST);
   showConnectionState("offline");
   if(code < 4000) {
     vscode.window.showErrorMessage(`Sync: Cannot reach the server at ${getServerUrl()}. Is it running? (setting sync.serverUrl)`);
@@ -129,8 +139,9 @@ function handleLiveClosed(code: number): void {
 function reconnectLive(): void {
   const connect = () => connectLive({ action: "join_session", sessionKey: session.key });
   if(liveAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    hideRetry(LIVE_LOST);
     showConnectionState("offline");
-    vscode.window.showErrorMessage("Sync: Lost the connection to the server.", "Reconnect").then((choice) => {
+    vscode.window.showErrorMessage(`Sync: Could not reconnect after ${MAX_RECONNECT_ATTEMPTS} attempts.`, "Reconnect").then((choice) => {
       if(!choice || !session.key || live) return;
       liveAttempts = 0;
       connect();
@@ -138,7 +149,9 @@ function reconnectLive(): void {
     return;
   }
   showConnectionState("reconnecting");
-  liveTimer = setTimeout(connect, getDelay(liveAttempts++));
+  const delay = getDelay(liveAttempts++);
+  showRetry(LIVE_LOST, `${liveAttempts} of ${MAX_RECONNECT_ATTEMPTS}`, delay);
+  liveTimer = setTimeout(connect, delay);
 }
 
 // -- SYNC --
@@ -154,6 +167,7 @@ function connectSync(): void {
       if(message.type === "SYNC_READY") {
         syncReady = true;
         openedAt = Date.now();
+        if(hideRetry(SYNC_LOST)) showInfo("The connection for files is back.");
       }
       handleSyncMessage(message, () => socket === sync);
     },
@@ -161,8 +175,12 @@ function connectSync(): void {
       if(socket !== sync) return;
       sync = null;
       syncReady = false;
+      cancelTransfer();
       if(openedAt && Date.now() - openedAt > MAX_RECONNECT_DELAY) syncAttempts = 0;
-      if(joined) syncTimer = setTimeout(connectSync, getDelay(syncAttempts++));
+      if(!joined) return;
+      const delay = getDelay(syncAttempts++);
+      if(syncAttempts > 1) showRetry(SYNC_LOST, `${syncAttempts}`, delay); // the first one mostly succeeds
+      syncTimer = setTimeout(connectSync, delay);
     }
   );
 }
@@ -172,6 +190,7 @@ function closeSync(): void {
   const socket = sync;
   sync = null;
   syncReady = false;
+  cancelTransfer();
   socket?.close(1000);
 }
 
@@ -183,6 +202,9 @@ export function disconnect(): void {
   liveAttempts = 0;
   syncAttempts = 0;
   closeSync();
+  hideConnecting();
+  hideRetry(LIVE_LOST);
+  hideRetry(SYNC_LOST);
   const socket = live;
   live = null;
   joined = false;

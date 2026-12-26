@@ -45,7 +45,11 @@ async function askAndJoin(): Promise<void> {
     ignoreFocusOut: true,
   });
   const sessionKey = input?.trim();
-  if(!sessionKey || (!isKnownSession(sessionKey) && !await confirmReplacing())) return;
+  if(!sessionKey) {
+    vscode.window.showWarningMessage("Sync: No session key entered.");
+    return;
+  }
+  if(!isKnownSession(sessionKey) && !await confirmReplacing()) return;
   joinSession(sessionKey);
 }
 
@@ -70,7 +74,7 @@ function leaveSession(): void {
     return;
   }
   disconnect();
-  vscode.window.showInformationMessage("Sync: You left the session.");
+  vscode.window.showInformationMessage("Sync: You left the session and are disconnected from the server.");
 }
 
 async function copySessionKey(): Promise<void> {

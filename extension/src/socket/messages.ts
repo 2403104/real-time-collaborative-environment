@@ -5,17 +5,21 @@ import { handleFileMessage, isAnythingMoving, reopenFiles, startEditSync, trackD
 import * as mirror from "../handlers/mirror";
 import { confirmChange, isOutboxEmpty, resendChanges } from "../handlers/outbox";
 import {
-  handleCreated, handleDeleted, handleRenamed, handleSyncDone, handleSyncStart, requestFolderSync, shareFolder,
+  countFiles, handleCreated, handleDeleted, handleRenamed, handleSyncDone, handleSyncStart, requestFolderSync, shareFolder,
 } from "../handlers/treeHandler";
 import { isSyncReady } from "./connection";
 import { saveKey, session } from "../session";
+import { notifyDeleted, showFileProgress, showInfo } from "../ui/notifications";
 import { updatePeople } from "../ui/people";
 
 const CHECK_DELAY = 1000; // ms
+const FILES_PER_STEP = 20;
 const TREE_CHANGES = new Set(["CREATED", "DELETED", "RENAMED"]);
 
 /** The folder still has to be shared, because we have just started the session. */
 let hasToShare = false;
+/** We have just joined, so show what is loaded even if it is nothing. */
+let isJoining = false;
 /** We have joined a session for the first time, and its content is not complete yet. */
 let isFirstSync = false;
 
@@ -49,6 +53,7 @@ function startSession(message: { isNew: boolean; sessionKey: string; userId: str
   if(isReconnect) return; // continues with SYNC_READY
 
   hasToShare = isNew;
+  isJoining = !isNew;
   isFirstSync = !isNew && !mirror.isKnownSession(sessionKey);
   mirror.loadShared(sessionKey, !isFirstSync);
   saveKey(sessionKey);
@@ -57,13 +62,13 @@ function startSession(message: { isNew: boolean; sessionKey: string; userId: str
     enqueue(startDiskSync); // before sharing: remembers what is in the folder now
     startEditSync(); // files are uploaded in the background
   } else {
-    vscode.window.setStatusBarMessage(`$(check) Joined the session as ${username}`, 5000);
+    showInfo(`Connected. You joined the session as ${username}.`);
   }
 }
 
 async function offerKey(sessionKey: string): Promise<void> {
   const choice = await vscode.window.showInformationMessage(
-    "Sync: Session started. Share the key only with people you trust.", "Copy Session Key"
+    `Sync: Connected. New session started with the key ${sessionKey}. Share it only with people you trust.`, "Copy Session Key"
   );
   if(choice) await vscode.env.clipboard.writeText(sessionKey);
 }
@@ -83,6 +88,22 @@ export function handleSyncMessage(message: any, isCurrent: () => boolean): void 
   enqueue(async () => {
     if(isCurrent()) await handleFolderMessage(message);
   });
+}
+
+/** Files that are being loaded from the session. */
+let transfer: { progress: ReturnType<typeof showFileProgress>; total: number } | null = null;
+
+/** The connection was closed. After connecting again it starts over. */
+export function cancelTransfer(): void {
+  transfer?.progress.close();
+  transfer = null;
+}
+
+function finishTransfer(): void {
+  if(!transfer) return;
+  const { total } = transfer;
+  cancelTransfer();
+  showInfo(total === 0 ? "Workspace synced. Everything was up to date." : `Workspace synced: ${countFiles(total)} loaded.`);
 }
 
 /** Everything is being compared, see requestCheck(). */
@@ -117,6 +138,18 @@ export function enqueue(task: () => Promise<void>): Promise<void> {
   return queue;
 }
 
+/** In small steps, so that the progress is visible and the extension stays responsive. */
+async function writeFiles(files: any[], folders: string[]): Promise<void> {
+  const sessionKey = session.key;
+  handleCreated([], folders);
+  for(let i = 0; i < files.length && session.key === sessionKey; i += FILES_PER_STEP) {
+    const step = files.slice(i, i + FILES_PER_STEP);
+    handleCreated(step, []);
+    transfer?.progress.add(step.length);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 /** Must not wait for an answer of the server: that would be handled only after this. */
 async function handleFolderMessage(message: any): Promise<void> {
   for(let i = 0; isAnythingMoving() && i < 500; i++) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -125,6 +158,7 @@ async function handleFolderMessage(message: any): Promise<void> {
   if(TREE_CHANGES.has(message.type) && !isOutboxEmpty()) requestCheck();
   switch(message.type) {
     case "SYNC_READY":
+      isChecking = false;
       if(hasToShare) {
         hasToShare = false;
         shareFolder().catch((err) => vscode.window.showErrorMessage(`Sync: Could not share the folder: ${err.message}`));
@@ -137,12 +171,19 @@ async function handleFolderMessage(message: any): Promise<void> {
     case "SYNC_START":
       await handleSyncStart(message.extraFiles, message.version, isFirstSync);
       startEditSync(); // the contents follow in the background
+      cancelTransfer();
+      if(!isSyncReady()) break; // disconnected meanwhile: starts over
+      if(isJoining || (message.total > 0 && !isChecking)) {
+        transfer = { progress: showFileProgress("Syncing workspace", message.total), total: message.total };
+      }
+      isJoining = false;
       break;
     case "SYNC_FILES":
-      handleCreated(message.files, message.folders);
+      await writeFiles(message.files, message.folders);
       break;
     case "SYNC_DONE":
       handleSyncDone();
+      finishTransfer();
       isFirstSync = false;
       mirror.setComplete();
       await finishDiskSync();
@@ -161,7 +202,7 @@ async function handleFolderMessage(message: any): Promise<void> {
       break;
     case "DELETED":
       await handleDeleted(message.path);
-      vscode.window.setStatusBarMessage(`$(trash) ${message.by} deleted ${message.path}`, 5000);
+      notifyDeleted(message.by, message.path);
       break;
     case "RENAMED":
       await handleRenamed(message.oldPath, message.newPath);
