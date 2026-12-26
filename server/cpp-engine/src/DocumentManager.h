@@ -53,7 +53,7 @@ namespace CppEngine {
       const std::string& sessionKey,
       const std::string& fileId,
       const std::string& filePath,
-      const std::string& content
+      const std::u16string& content
     );
 
     /// @brief Will check if the file is already open
@@ -83,7 +83,7 @@ namespace CppEngine {
       const std::string& sessionKey,
       const std::string& fileId,
       int offset,
-      const std::string& text    
+      const std::u16string& text    
     );
 
     /// @brief Delete characters at an absolute offset.
@@ -152,7 +152,7 @@ namespace CppEngine {
 
     /// @brief Reconstruct and return the full file content.
     /// @note  Called every 10s by Node.js for MongoDB save.
-    std::string getBuffer(
+    std::u16string getBuffer(
       const std::string& sessionKey,
       const std::string& fileId
     ) const;
@@ -174,8 +174,8 @@ namespace CppEngine {
       const std::string&        sessionKey,
       const std::string&        fileId,
       const std::string&        filePath,
-      const std::string&        original,
-      const std::string&        add,
+      const std::u16string&       original,
+      const std::u16string&       add,
       const std::vector<Piece>& pieces
     );
 

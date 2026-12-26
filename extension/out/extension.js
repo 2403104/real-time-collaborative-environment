@@ -45,7 +45,6 @@ const fileTreeHandler_1 = require("./handlers/fileTreeHandler");
 const authHandler_1 = require("./handlers/authHandler");
 const editHandler_1 = require("./handlers/editHandler");
 const dropDownHandler_1 = require("./handlers/dropDownHandler");
-const fileTracker_1 = require("./handlers/fileTracker");
 const SYNC_FILE = ".sync.json";
 const GITIGNORE = ".gitignore";
 function getWorkspaceRoot() {
@@ -125,7 +124,6 @@ function activate(context) {
     (0, session_1.initSession)();
     (0, authHandler_1.authHandler)(context);
     (0, fileTreeHandler_1.registerFileTreeHandlers)(context);
-    (0, fileTracker_1.registerFileTracker)(context);
     (0, editHandler_1.registerEditHandlers)(context);
     (0, dropDownHandler_1.registerStatusHandler)(context);
 }

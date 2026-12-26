@@ -16,7 +16,7 @@ interface FileEntry {
 
 interface SessionEntry {
   users: Map<string, ConnectedUser>;   // userId -> connectedUser
-  currentFile: Map<string, string>;    // userId -> fileId
+  openFiles: Map<string, Set<string>>; // userId -> fileIds
   fileViewers: Map<string, FileEntry>; // fileId -> FileEntry
   pathToId: Map<string, string>;       // filePath -> fileId (THE NEW MAP)
 }
@@ -29,7 +29,7 @@ function getOrCreateSession(sessionKey: string) : SessionEntry {
   if(!sessions.has(sessionKey)) {
     sessions.set(sessionKey, {
       users: new Map(),
-      currentFile: new Map(),
+      openFiles: new Map(),
       fileViewers: new Map(),
       pathToId: new Map(), // Initialize the new map
     });
@@ -82,13 +82,11 @@ export function removeUser(ws: WebSocket): ConnectedUser | null {
   if(!session) return null;
 
   const user = session.users.get(userId) ?? null;
-  if(!user) return null;
+  // After a reconnect the user belongs to the new socket and must stay.
+  if(!user || user.ws !== ws) return null;
 
-  const currentFile = session.currentFile.get(userId);
-  if(currentFile) {
-    _removeFromFile(session, userId, currentFile);
-    session.currentFile.delete(userId);
-  }
+  session.openFiles.get(userId)?.forEach((fileId) => _removeFromFile(session, userId, fileId));
+  session.openFiles.delete(userId);
 
   session.users.delete(userId);
 
@@ -107,18 +105,19 @@ export function userEntersFile(
   const session = sessions.get(sessionKey);
   if(!session) return;
   
-  const prevFileId = session.currentFile.get(userId);
-  if(prevFileId && prevFileId !== fileId) {
-    _removeFromFile(session, userId, prevFileId);
+  let entry = session.fileViewers.get(fileId);
+  if(!entry) {
+    entry = { filePath, viewers: new Set() };
+    session.fileViewers.set(fileId, entry);
+  } else if(entry.filePath !== filePath) { // file was renamed
+    session.pathToId.delete(entry.filePath);
+    entry.filePath = filePath;
   }
+  session.pathToId.set(filePath, fileId);
+  entry.viewers.add(userId);
 
-  if(!session.fileViewers.has(fileId)) {
-    session.fileViewers.set(fileId, { filePath, viewers: new Set() });
-    session.pathToId.set(filePath, fileId); // Populate the new map
-  }
-
-  session.fileViewers.get(fileId)!.viewers.add(userId);
-  session.currentFile.set(userId, fileId);
+  if(!session.openFiles.has(userId)) session.openFiles.set(userId, new Set());
+  session.openFiles.get(userId)!.add(fileId);
 }
 
 export function userLeavesFile(sessionKey:string, userId: string, fileId: string) {
@@ -126,7 +125,7 @@ export function userLeavesFile(sessionKey:string, userId: string, fileId: string
   if(!session) return;
 
   _removeFromFile(session, userId, fileId);
-  session.currentFile.delete(userId);
+  session.openFiles.get(userId)?.delete(fileId);
 }
 
 export function getUser(ws : WebSocket) : ConnectedUser | null {
@@ -176,8 +175,8 @@ export function getFilePath(
   return path;
 }
 
-export function getUserCurrentFile(sessionKey: string, userId: string) : string | null {
-  return sessions.get(sessionKey)?.currentFile.get(userId) ?? null;
+export function getUserOpenFiles(sessionKey: string, userId: string) : string[] {
+  return Array.from(sessions.get(sessionKey)?.openFiles.get(userId) ?? []);
 }
 
 export function isSessionEmpty(sessionKey: string): boolean {
@@ -206,12 +205,4 @@ export function getFileIdByPath(sessionKey: string, filePath: string): string | 
     session.pathToId.get(joinPathSessionKey(filePath, sessionKey)) ??
     null
   );
-}
-
-export function getUserCurrentFileBeforeRemoval(ws: WebSocket): { sessionKey: string; userId: string; fileId: string | null } | null {
-  const index = wsIndex.get(ws);
-  if(!index) return null;
-  const {sessionKey, userId} = index;
-  const fileId = sessions.get(sessionKey)?.currentFile.get(userId) ?? null;
-  return {sessionKey, userId, fileId};
 }

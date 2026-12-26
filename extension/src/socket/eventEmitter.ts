@@ -1,10 +1,8 @@
 // will route the messages (all the messages incoming from the server)
 import * as vscode from "vscode";
-import * as path from "path";
-import * as fs from "fs";
 
 import { writeSyncJsonFile } from "../extension";
-import { handleIncomingFileEdit } from "../handlers/editHandler";
+import { handleFileMessage, startEditSync } from "../handlers/editHandler";
 import { handleFileTree } from "../handlers/fileTracker";
 import { handleIncomingDirCreated, handleIncomingDirMoved, handleIncomingDirRename, handleIncomingFileCreated, handleIncomingFileDeleted, handleIncomingFileMoved, handleIncomingFileRenamed, hanldeIncomingDirDelete } from "../handlers/fileTreeHandler";
 import { startSync } from "../handlers/syncHandler";
@@ -13,17 +11,14 @@ import { updateFilePresence, updateTotalUserCount } from "../ui/statusManager";
 import { buildLocalManifest } from "../utils/manifest";
 import { setSession } from "../utils/session";
 
-function updateSettingToUseLF() : void {
-  const folders  = vscode.workspace.workspaceFolders;
-  if(!folders || folders.length === 0) return;
-  const dirPath = folders[0].uri.fsPath;
-  const vscodeDir = path.join(dirPath, ".vscode");
-  if (!fs.existsSync(vscodeDir)) {
-    fs.mkdirSync(vscodeDir, { recursive: true });
+/** New files in this workspace use LF. Changes only this one setting. */
+async function updateSettingToUseLF() : Promise<void> {
+  try {
+    await vscode.workspace.getConfiguration("files")
+      .update("eol", "\n", vscode.ConfigurationTarget.Workspace);
+  } catch (err: any) {
+    console.warn("[Sync] Could not set files.eol:", err.message);
   }
-  const settingsPath = path.join(vscodeDir, "settings.json");
-  const settingsContent = { "files.eol": "\n" }; 
-  fs.writeFileSync(settingsPath, JSON.stringify(settingsContent, null, 2));
 }
 
 export async function routeMessage(message : any): Promise<void> {
@@ -40,7 +35,8 @@ export async function routeMessage(message : any): Promise<void> {
         setSession({ sessionKey: message.sessionKey });
         writeSyncJsonFile(message.sessionKey);
         showMessage(`Sync: New session started! Key: ${message.sessionKey}`);
-        updateSettingToUseLF();
+        startEditSync();
+        await updateSettingToUseLF();
         console.log(`[Sync] Session created: ${message.sessionKey}`);
       }
       break;
@@ -55,19 +51,23 @@ export async function routeMessage(message : any): Promise<void> {
         const folders  = vscode.workspace.workspaceFolders;
         if(!folders || folders.length === 0) break;
         const dirPath = folders[0].uri.fsPath;
-        updateSettingToUseLF();
+        await updateSettingToUseLF();
         const localManifest = await buildLocalManifest(dirPath);
-        await startSync(localManifest);
+        try {
+          await startSync(localManifest);
+        } catch (err: any) {
+          showError(`Sync: Could not sync the folder: ${err.message}`);
+        }
+        startEditSync();
         console.log(`[Sync] Joined Existing session: ${message.sessionKey}`);
       }
       break;
 
     case "FILE_EDIT":
-      handleIncomingFileEdit(message);
-      break;
-
     case "FILE_SYNC":
-      // Done
+    case "FILE_ACK":
+    case "FILE_REOPEN":
+      await handleFileMessage(message);
       break;
 
     case "SESSION_STATE":

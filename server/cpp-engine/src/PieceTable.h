@@ -31,20 +31,21 @@ namespace CppEngine {
     int offsetInPiece;  // How far inside that piece
   };
 
+  // Text is UTF-16 so that offsets and lengths mean the same thing here, in JavaScript and in VS Code.
   class PieceTable {
   public:
 
     /// @brief Initialize with existing file content (loaded from MongoDB).
     /// @param originalContent pass empty string "" for a new file    
-    explicit PieceTable(const std::string& originalContent);
+    explicit PieceTable(const std::u16string& originalContent);
 
     /// @brief Reconstruct from a Redis snapshot (crash recovery).
     /// @param original  the original buffer at time of snapshot
     /// @param add       the add buffer at time of snapshot
     /// @param pieces    in-order piece array returned by getPieces()
     PieceTable(
-      const std::string& original,
-      const std::string& add,
+      const std::u16string& original,
+      const std::u16string& add,
       const std::vector<Piece>& pieces
     );
 
@@ -58,7 +59,7 @@ namespace CppEngine {
     /// @brief  Insert text at an absolute offset
     /// @param offset rangeOffset from VS Code
     /// @param text text to insert
-    void insert(int offset, const std::string& text);
+    void insert(int offset, const std::u16string& text);
 
     /// @brief Delete characters starting at an absolute offset.
     /// @param offset rangeOffset from VS Code
@@ -67,7 +68,7 @@ namespace CppEngine {
 
     /// @brief Reconstruct and return the full file content as a string
     /// @return Called every 10s - Node.js saves the result to the MongoDb
-    std::string getBuffer() const;
+    std::u16string getBuffer() const;
 
     /// @brief Return the piece list as a vector for Redis snapshot.
     /// @note  Called every 5-6s — Node.js serializes to JSON and stores in Redis.
@@ -79,8 +80,8 @@ namespace CppEngine {
 
   private:
 
-    std::string _original;    // set once in the constructor
-    std::string _add;         // grow as user types
+    std::u16string _original;    // set once in the constructor
+    std::u16string _add;         // grow as user types
     PieceNode* _root;         // root of the RBT
     PieceNode* _nil;          // nil node (always black)
     int _totalLength;         // total chars across all pieces
@@ -134,7 +135,7 @@ namespace CppEngine {
     void inorder(PieceNode* node, std::vector<Piece>& result) const;
 
     /// @brief Inorder traversal — reconstructs buffer string.
-    void buildBuffer(PieceNode* node, std::string& result) const;
+    void buildBuffer(PieceNode* node, std::u16string& result) const;
 
     /// @brief Bulk load a sorted piece vector into a balanced RBT.
     /// @note  Used by the recovery constructor. O(n), zero rotations.

@@ -120,7 +120,7 @@ async function processSyncQueue(): Promise<void> {
       if(!uri) continue;
       if(node.type === "folder") {
         await vscode.workspace.fs.createDirectory(uri);
-      } else if(node.type === "file") {
+      } else if(node.type === "file" && !isOpen(uri)) {
         const parentUri = vscode.Uri.joinPath(uri, "..");
         await vscode.workspace.fs.createDirectory(parentUri);
         await vscode.workspace.fs.writeFile(uri, encoder.encode(node.content));
@@ -135,6 +135,12 @@ async function processSyncQueue(): Promise<void> {
   } 
   isProcessingQueue = false;
 }
+
+/** Open documents get their content through FILE_SYNC, which also keeps unsent local edits. */
+function isOpen(uri: vscode.Uri): boolean {
+  return vscode.workspace.textDocuments.some((document) => document.uri.toString() === uri.toString());
+}
+
 function resolveUri(relativePath: string): vscode.Uri | null {
   const folders = vscode.workspace.workspaceFolders;
   if (!folders || folders.length === 0) return null;

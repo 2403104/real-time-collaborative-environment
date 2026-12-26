@@ -36,8 +36,6 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.routeMessage = routeMessage;
 // will route the messages (all the messages incoming from the server)
 const vscode = __importStar(require("vscode"));
-const path = __importStar(require("path"));
-const fs = __importStar(require("fs"));
 const extension_1 = require("../extension");
 const editHandler_1 = require("../handlers/editHandler");
 const fileTracker_1 = require("../handlers/fileTracker");
@@ -47,18 +45,15 @@ const notifications_1 = require("../ui/notifications");
 const statusManager_1 = require("../ui/statusManager");
 const manifest_1 = require("../utils/manifest");
 const session_1 = require("../utils/session");
-function updateSettingToUseLF() {
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders || folders.length === 0)
-        return;
-    const dirPath = folders[0].uri.fsPath;
-    const vscodeDir = path.join(dirPath, ".vscode");
-    if (!fs.existsSync(vscodeDir)) {
-        fs.mkdirSync(vscodeDir, { recursive: true });
+/** New files in this workspace use LF. Changes only this one setting. */
+async function updateSettingToUseLF() {
+    try {
+        await vscode.workspace.getConfiguration("files")
+            .update("eol", "\n", vscode.ConfigurationTarget.Workspace);
     }
-    const settingsPath = path.join(vscodeDir, "settings.json");
-    const settingsContent = { "files.eol": "\n" };
-    fs.writeFileSync(settingsPath, JSON.stringify(settingsContent, null, 2));
+    catch (err) {
+        console.warn("[Sync] Could not set files.eol:", err.message);
+    }
 }
 async function routeMessage(message) {
     console.log(`[MESSAGE TYPE] ${message.type}`);
@@ -73,7 +68,8 @@ async function routeMessage(message) {
                 (0, session_1.setSession)({ sessionKey: message.sessionKey });
                 (0, extension_1.writeSyncJsonFile)(message.sessionKey);
                 (0, notifications_1.showMessage)(`Sync: New session started! Key: ${message.sessionKey}`);
-                updateSettingToUseLF();
+                (0, editHandler_1.startEditSync)();
+                await updateSettingToUseLF();
                 console.log(`[Sync] Session created: ${message.sessionKey}`);
             }
             break;
@@ -87,17 +83,23 @@ async function routeMessage(message) {
                 if (!folders || folders.length === 0)
                     break;
                 const dirPath = folders[0].uri.fsPath;
-                updateSettingToUseLF();
+                await updateSettingToUseLF();
                 const localManifest = await (0, manifest_1.buildLocalManifest)(dirPath);
-                await (0, syncHandler_1.startSync)(localManifest);
+                try {
+                    await (0, syncHandler_1.startSync)(localManifest);
+                }
+                catch (err) {
+                    (0, notifications_1.showError)(`Sync: Could not sync the folder: ${err.message}`);
+                }
+                (0, editHandler_1.startEditSync)();
                 console.log(`[Sync] Joined Existing session: ${message.sessionKey}`);
             }
             break;
         case "FILE_EDIT":
-            (0, editHandler_1.handleIncomingFileEdit)(message);
-            break;
         case "FILE_SYNC":
-            // Done
+        case "FILE_ACK":
+        case "FILE_REOPEN":
+            await (0, editHandler_1.handleFileMessage)(message);
             break;
         case "SESSION_STATE":
             console.log("[Sync] SESSION_STATE received:", JSON.stringify(message));

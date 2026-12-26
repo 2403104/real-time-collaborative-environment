@@ -34,38 +34,10 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.isSyncingFileTree = void 0;
-exports.registerFileTracker = registerFileTracker;
 exports.handleFileTree = handleFileTree;
 const vscode = __importStar(require("vscode"));
-const connection_1 = require("../socket/connection");
 const pathUtils_1 = require("../utils/pathUtils");
 const notifications_1 = require("../ui/notifications");
-const ignoreFilter_1 = require("../utils/ignoreFilter");
-function registerFileTracker(context) {
-    const onOpen = vscode.workspace.onDidOpenTextDocument((document) => {
-        const relativePath = (0, pathUtils_1.getRelativePath)(document.uri);
-        if (!relativePath)
-            return;
-        if ((0, ignoreFilter_1.shouldIgnore)(relativePath))
-            return;
-        (0, connection_1.send)({
-            type: "FILE_OPEN",
-            filePath: relativePath
-        });
-    });
-    const onClose = vscode.workspace.onDidCloseTextDocument((document) => {
-        const relativePath = (0, pathUtils_1.getRelativePath)(document.uri);
-        if (!relativePath)
-            return;
-        if ((0, ignoreFilter_1.shouldIgnore)(relativePath))
-            return;
-        (0, connection_1.send)({
-            type: "FILE_CLOSE",
-            filePath: relativePath
-        });
-    });
-    context.subscriptions.push(onOpen, onClose);
-}
 exports.isSyncingFileTree = false;
 async function handleFileTree(fileTree) {
     const workspaceFolders = vscode.workspace.workspaceFolders;

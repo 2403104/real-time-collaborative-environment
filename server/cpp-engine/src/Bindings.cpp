@@ -19,7 +19,7 @@ namespace CppEngine {
     std::string sessionKey = info[0].As<Napi::String>().Utf8Value();
     std::string fileId = info[1].As<Napi::String>().Utf8Value();
     std::string filePath = info[2].As<Napi::String>().Utf8Value();
-    std::string content = info[3].As<Napi::String>().Utf8Value();
+    std::u16string content = info[3].As<Napi::String>().Utf16Value();
     
     try {
       DocumentManager::getInstance().openFile(
@@ -92,7 +92,7 @@ namespace CppEngine {
     std::string sessionKey = info[0].As<Napi::String>().Utf8Value();
     std::string fileId = info[1].As<Napi::String>().Utf8Value();
     int offset = info[2].As<Napi::Number>().Int32Value();
-    std::string text = info[3].As<Napi::String>().Utf8Value();
+    std::u16string text = info[3].As<Napi::String>().Utf16Value();
 
     try {
       DocumentManager::getInstance().insert(
@@ -275,7 +275,7 @@ namespace CppEngine {
     std::string fileId = info[1].As<Napi::String>().Utf8Value();
 
     try {
-      std::string buffer = DocumentManager::getInstance().getBuffer(
+      std::u16string buffer = DocumentManager::getInstance().getBuffer(
         sessionKey, fileId
       );
 
@@ -432,8 +432,8 @@ Napi::Value IsFileOpen(const Napi::CallbackInfo& info) {
     std::string sessionKey = info[0].As<Napi::String>().Utf8Value();
     std::string fileId = info[1].As<Napi::String>().Utf8Value();
     std::string filePath = info[2].As<Napi::String>().Utf8Value();
-    std::string original = info[3].As<Napi::String>().Utf8Value();
-    std::string add = info[4].As<Napi::String>().Utf8Value();
+    std::u16string original = info[3].As<Napi::String>().Utf16Value();
+    std::u16string add = info[4].As<Napi::String>().Utf16Value();
     std::vector<Piece> pieces;
 
     Napi::Array jsArray = info[5].As<Napi::Array>();

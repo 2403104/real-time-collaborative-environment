@@ -63,7 +63,7 @@ namespace CppEngine {
     const std::string& sessionKey,
     const std::string& fileId,
     const std::string& filePath,
-    const std::string& content
+    const std::u16string& content
   ) {
     auto& session = _documents[sessionKey];
     if(session.find(fileId) != session.end()) {
@@ -109,7 +109,7 @@ namespace CppEngine {
     const std::string& sessionKey,
     const std::string& fileId,
     int offset,
-    const std::string& text
+    const std::u16string& text
   ) {
     getState(sessionKey, fileId).pieceTable->insert(offset, text);
   }
@@ -180,7 +180,7 @@ namespace CppEngine {
     return getState(sessionKey, fileId).pieceTable->getPieces();
   }
 
-  std::string DocumentManager::getBuffer(
+  std::u16string DocumentManager::getBuffer(
     const std::string& sessionKey,
     const std::string& fileId
   ) const {
@@ -213,8 +213,8 @@ namespace CppEngine {
     const std::string& sessionKey,
     const std::string& fileId,
     const std::string& filePath,
-    const std::string& original,
-    const std::string& add,
+    const std::u16string& original,
+    const std::u16string& add,
     const std::vector<Piece>& pieces
   ) {
     auto& session = _documents[sessionKey]; 

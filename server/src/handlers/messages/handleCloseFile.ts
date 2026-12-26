@@ -1,46 +1,30 @@
-import { ConnectedUser, userLeavesFile, getFileViewers } from "../../session/sessionManager";
+import { ConnectedUser, getFileIdByPath, userLeavesFile } from "../../session/sessionManager";
 import { sendError, broadcastSessionState } from "../../broadcast";
-import { getNodeByPath } from "../../db/operation";
 import engine from "../../engine";
-import { unregisterFileInDirtyTracker } from "../../timers/dirtyTracker";
+import { releaseFileIfUnused } from "../../timers/dirtyTracker";
 
 export async function handleCloseFile(user: ConnectedUser, message: {filePath: string}) : Promise<void> {
-  const {sessionKey, workspaceId, username} = user;
+  const {sessionKey, userId, username} = user;
   const {filePath} = message;
   if(!filePath) {
     sendError(user.ws, "MISSING_PATH", "FILE_CLOSE requires path.");
     return;  
   }
-  const node = await getNodeByPath(workspaceId, filePath);
-  if(!node) {
-    return;
-  }
-  const fileId = node._id.toString();
-  try {
-    engine.clearViewer(sessionKey, fileId, username);
-    if(engine.getModifyingUser(sessionKey, fileId) === username) {
-      engine.clearModifyingUser(sessionKey, fileId);
-    }
-  } catch (err: any) {
-    // file is already closed
-  }
+  const fileId = getFileIdByPath(sessionKey, filePath);
+  if(!fileId) return;
 
-  userLeavesFile(sessionKey, user.userId, fileId);
-  const remainViewers = getFileViewers(sessionKey, fileId);
-  if(remainViewers.length === 0) {
-    try {
-      unregisterFileInDirtyTracker(sessionKey, fileId);
-      engine.closeFile(sessionKey, fileId);
-    } catch (err: any) {
-      // Already closed
-    }
-  }
-  try {
-    broadcastSessionState(sessionKey, engine.getAllFileStates(sessionKey));
-  } catch (err: any) {
-    
-  }
+  leaveFile(sessionKey, userId, username, fileId);
+  await releaseFileIfUnused(sessionKey, fileId);
+  broadcastSessionState(sessionKey, engine.getAllFileStates(sessionKey));
   console.log(
     `[CloseFile] ${username} closed ${filePath} in session ${sessionKey}`
   );
+}
+
+export function leaveFile(sessionKey: string, userId: string, username: string, fileId: string): void {
+  engine.clearViewer(sessionKey, fileId, username);
+  if(engine.getModifyingUser(sessionKey, fileId) === username) {
+    engine.clearModifyingUser(sessionKey, fileId);
+  }
+  userLeavesFile(sessionKey, userId, fileId);
 }

@@ -1,30 +1,6 @@
 import * as vscode from "vscode";
-import { send } from "../socket/connection";
-import { getRelativePath, resolveAbsolutePath } from "../utils/pathUtils";
+import { resolveAbsolutePath } from "../utils/pathUtils";
 import { showMessage } from "../ui/notifications";
-import { shouldIgnore } from "../utils/ignoreFilter";
-
-export function registerFileTracker(context: vscode.ExtensionContext) : void {
-  const onOpen = vscode.workspace.onDidOpenTextDocument((document) => {
-    const relativePath = getRelativePath(document.uri);
-    if(!relativePath) return;
-    if(shouldIgnore(relativePath)) return;
-    send({
-      type: "FILE_OPEN",
-      filePath: relativePath
-    });  
-  });
-  const onClose = vscode.workspace.onDidCloseTextDocument((document) => {
-    const relativePath = getRelativePath(document.uri);
-    if(!relativePath) return;
-    if(shouldIgnore(relativePath)) return;
-    send({
-      type: "FILE_CLOSE",
-      filePath: relativePath
-    });  
-  });
-  context.subscriptions.push(onOpen, onClose);
-}
 
 export interface FileTreeNode {
   type: "file" | "folder";

@@ -12,21 +12,18 @@ function computeHash(content: string): string {
   return crypto.createHash("sha256").update(content).digest("hex");
 }
 
+/** Throws if saving fails, so that the caller can keep the content and try again. */
 export async function saveFileContent(nodeId: string, content: string): Promise<void> {
-  try {
-    const newHash = computeHash(content);
-    const existing = await FileContent.findOne({ nodeId }).select("hash").lean();
-    
-    if (existing && existing.hash === newHash) return;
+  const newHash = computeHash(content);
+  const existing = await FileContent.findOne({ nodeId }).select("hash").lean();
+  
+  if (existing && existing.hash === newHash) return;
 
-    await FileContent.findOneAndUpdate(
-      { nodeId },
-      { nodeId, content, hash: newHash },
-      { upsert: true, new: true }
-    );
-  } catch (err: any) {
-    console.error(`[DB] saveFileContent failed [${nodeId}]:`, err.message);
-  }
+  await FileContent.findOneAndUpdate(
+    { nodeId },
+    { nodeId, content, hash: newHash },
+    { upsert: true, new: true }
+  );
 }
 
 export async function loadFileHash(contentId : string) : Promise<string> {

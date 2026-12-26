@@ -1,11 +1,14 @@
 import { WebSocket } from "ws";
 // import { publisher } from "../db/redis";
-import { getSessionUsers, getFileViewers, ConnectedUser, getFilePath } from "../session/sessionManager";
+import { getSessionUsers, ConnectedUser } from "../session/sessionManager";
+import { TextOperation } from "../ot/textOperation";
 
 export type OutgoingMessage =
   | SessionStateMessage
   | FileEditMessage
   | FileSyncMessage
+  | FileAckMessage
+  | FileReopenMessage
   | FileCreatedMessage
   | FileDeletedMessage
   | FileRenamedMessage
@@ -50,16 +53,32 @@ export interface FileStatusPayload {
 export interface FileEditMessage {
   type: "FILE_EDIT";
   filePath: string;
-  offset: number;
-  length: number;
-  text: string;
+  rev: number;        // revision of the file after this edit
+  op: TextOperation;
   sentBy: string;
+}
+
+/** Tells the author of an edit that it was applied. */
+export interface FileAckMessage {
+  type: "FILE_ACK";
+  filePath: string;
+  id: string;
+  rev: number;
+}
+
+/** Tells a client that is out of step to send FILE_OPEN again. */
+export interface FileReopenMessage {
+  type: "FILE_REOPEN";
+  filePath: string;
 }
 
 export interface FileSyncMessage {
   type: "FILE_SYNC";
   filePath: string;
+  openId: string;            // the FILE_OPEN this answers
   content: string;
+  rev: number;
+  lastEditId: string | null; // last edit of the receiving user that was applied
 }
 
 export interface FileCreatedMessage {
@@ -131,35 +150,22 @@ export function broadcastToSession(sessionKey: string, message: OutgoingMessage,
   });
 }
 
-export function broadcastFileEdit(
-  sessionKey: string,
-  fileId: string,
-  offset: number,
-  length: number,
-  text:  string,
-  senderUserId:  string,
-  senderUsername: string
-): void {
-  let filePath = getFilePath(sessionKey, fileId);
-  if(!filePath) return;
-  filePath = filePath.replace(/\\/g, "/");
-  const message: FileEditMessage = {
-    type: "FILE_EDIT",
-    filePath: filePath,
-    offset,
-    length,
-    text,
-    sentBy: senderUsername,
-  };
-  broadcastToSession(sessionKey, message, senderUserId);
-}
-
-// Complete it optimally (do not send whole file content instead send the diff)
-export function sendFileSync(user: ConnectedUser, filePath: string, content: string) : void {
+// Sent once when a file is opened; afterwards only edits are exchanged.
+export function sendFileSync(
+  user: ConnectedUser,
+  filePath: string,
+  openId: string,
+  content: string,
+  rev: number,
+  lastEditId: string | null
+) : void {
   const message: FileSyncMessage = {
     type: "FILE_SYNC",
     filePath,
+    openId,
     content,
+    rev,
+    lastEditId,
   };
   sendToUser(user, message);
 }

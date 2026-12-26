@@ -1,6 +1,6 @@
 import { ConnectedUser, getFileIdByPath } from "../../session/sessionManager";
-import { broadcastFileEdit, sendError } from "../../broadcast";
-import engine from "../../engine";
+import { broadcastToSession, sendError, sendToUser } from "../../broadcast";
+import { applyEdit } from "../../ot/revisions";
 import { handleStartModifying } from "./handleStartModifying";
 import { handleStopModifying } from "./handleStopModifying";
 import { markDirty } from "../../timers/dirtyTracker";
@@ -10,62 +10,45 @@ const MODIFYING_TIMEOUT = 3000; // ms
 
 export async function handleFileEdit(
   user: ConnectedUser, 
-  message: { filePath: string; offset: number; length: number; text: string }
+  message: { filePath: string; id: string; rev: number; op: unknown }
 ): Promise<void> {
   const { sessionKey, username, userId } = user;
-  let { filePath, offset, length, text } = message;
+  const { filePath, id, rev, op } = message;
 
-  if (
-    !filePath ||
-    offset === undefined ||
-    length === undefined ||
-    text === undefined
-  ) {
-    sendError(user.ws, "MISSING_FIELDS", "FILE_EDIT requires filePath.");
+  if (!filePath || !id || rev === undefined || !op) {
+    sendError(user.ws, "MISSING_FIELDS", "FILE_EDIT requires filePath, id, rev and op.");
     return;
   }
-
-  filePath = filePath.replace(/\\/g, "/");
-
-  const cooldownKey = `${sessionKey}:${userId}:${filePath}`;
-  const isAlreadyModifying = modifyingCooldowns.has(cooldownKey);
-
-  if (!isAlreadyModifying) {
-    handleStartModifying(user, { filePath });
-  }
-  
-  if (length === 0 && text === "") return;
 
   const fileId = getFileIdByPath(sessionKey, filePath);
-  
-  if (!fileId) {
-    sendError(user.ws, "FILE_NOT_FOUND", `File ID not found for path: ${filePath}`);
+  const applied = fileId ? applyEdit(sessionKey, fileId, userId, id, rev, op) : null;
+  if (!fileId || !applied) {
+    // The client is out of step with the server: it has to load the file again.
+    console.warn(`[FileEdit] Rejected edit of ${filePath} by ${username}, asking for reopen`);
+    sendToUser(user, { type: "FILE_REOPEN", filePath });
     return;
   }
 
-  // console.log(`length: ${length} \n filePath: ${filePath}\n offset: ${offset}\n text: ${text}`);
-  try {
-    if (length === 0) {
-      engine.insert(sessionKey, fileId, offset, text);
-    } else if (text === "") {
-      engine.remove(sessionKey, fileId, offset, length);
-    } else {
-      engine.remove(sessionKey, fileId, offset, length);
-      engine.insert(sessionKey, fileId, offset, text);
-    }
-  } catch (err: any) {
-    sendError(user.ws, "ENGINE_ERROR", err.message);
-    return;
-  }
+  // No await between applying and sending: everybody has to receive edits in revision order.
+  sendToUser(user, { type: "FILE_ACK", filePath, id, rev: applied.rev });
+  broadcastToSession(
+    sessionKey,
+    { type: "FILE_EDIT", filePath, rev: applied.rev, op: applied.op, sentBy: username },
+    userId
+  );
   markDirty(sessionKey, fileId);
 
-  broadcastFileEdit(sessionKey, fileId, offset, length, text, userId, username);
+  const cooldownKey = `${sessionKey}:${userId}:${filePath}`;
+  if (!modifyingCooldowns.has(cooldownKey)) {
+    handleStartModifying(user, { filePath });
+  }
   clearTimeout(modifyingCooldowns.get(cooldownKey));
   modifyingCooldowns.set(
     cooldownKey,
     setTimeout(() => {
       modifyingCooldowns.delete(cooldownKey);
-      handleStopModifying(user, { filePath: filePath });
+      // The file may have been closed in the meantime.
+      if (getFileIdByPath(sessionKey, filePath)) handleStopModifying(user, { filePath });
     }, MODIFYING_TIMEOUT)
   )
 }

@@ -9,9 +9,9 @@ namespace CppEngine {
   }
 
   // New file or Mongodb load
-  PieceTable::PieceTable(const std::string& originalContent) :
+  PieceTable::PieceTable(const std::u16string& originalContent) :
     _original(originalContent),
-    _add(""),
+    _add(),
     _totalLength(static_cast<int>(originalContent.size())) {
       _nil = new PieceNode;
       _nil -> isRed = false;
@@ -35,8 +35,8 @@ namespace CppEngine {
 
     // Rebuild from Redis snapshot
     PieceTable::PieceTable (
-      const std::string& original,
-      const std::string& add,
+      const std::u16string& original,
+      const std::u16string& add,
       const std::vector<Piece>& pieces    
     ) 
       :
@@ -129,16 +129,16 @@ namespace CppEngine {
       inorder(node -> right, result);
     }
 
-    void PieceTable::buildBuffer(PieceNode* node, std::string& result) const {
+    void PieceTable::buildBuffer(PieceNode* node, std::u16string& result) const {
       if(node == _nil) return;
       buildBuffer(node -> left, result);
-      const std::string &buf = (node -> piece.bufferType == BufferType::ORIGINAL) ? _original : _add;
+      const std::u16string &buf = (node -> piece.bufferType == BufferType::ORIGINAL) ? _original : _add;
       result += buf.substr(node -> piece.start, node -> piece.length);
       buildBuffer(node -> right, result);
     }
 
-    std::string PieceTable::getBuffer() const {
-      std::string result;
+    std::u16string PieceTable::getBuffer() const {
+      std::u16string result;
       result.reserve(_totalLength);
       buildBuffer(_root, result);
       return result;
@@ -399,9 +399,12 @@ namespace CppEngine {
         y = minimum(z -> right);
         yOriginallyRed = y ->  isRed;
         x = y -> right;
+        // Lowest node whose left subtree changed; leftLen must be refreshed from here up to the root.
+        PieceNode* fixFrom = y;
         if(y -> parent == z) {
           x -> parent = y;
         } else {
+          fixFrom = y -> parent;
           transplant(y, y -> right);
           y -> right = z -> right;
           y -> right -> parent = y;
@@ -410,7 +413,7 @@ namespace CppEngine {
         y -> left = z -> left;
         y -> left -> parent = y;
         y -> isRed = z -> isRed;
-        updateLeftLen(y);
+        updateLeftLen(fixFrom);
       }
       delete(z);
       if(!yOriginallyRed) {
@@ -419,7 +422,7 @@ namespace CppEngine {
       }
     }
 
-    void PieceTable::insert(int offset, const std::string& text) {
+    void PieceTable::insert(int offset, const std::u16string& text) {
       if(text.empty()) return;
       int addStart = static_cast<int>(_add.size());
       _add += text;

@@ -6,12 +6,18 @@ PREREQUISITES
 - Node.js (v18+)
 - VS Code
 - MongoDB: already configured in .env (Atlas)
+- C++ compiler, make and Python 3 (needed once to build the engine)
 
 
 STEP 1 - Install Server Dependencies
 -------------------------------------
     cd sync-project/server(go to server directory)
     npm install
+
+Then build the C++ engine (again after every change in cpp-engine/src):
+    cd cpp-engine
+    npm install
+    npx node-gyp rebuild
 
 
 STEP 2 - Environment File (create .env file and put the content given below )
@@ -20,7 +26,7 @@ The server/.env file should contain:
     PORT=8080
     NODE_ENV=development
 
-    MONGO_URI=mongodb+srv://admin:YT2tZMiYv8hSayp5@cluster0.5gqni.mongodb.net/syncdb?retryWrites=true&w=majority&appName=Cluster0
+    MONGO_URI=mongodb+srv://<user>:<password>@<your-cluster>/syncdb?retryWrites=true&w=majority
 
     REDIS_HOST=127.0.0.1
     REDIS_PORT=6379
@@ -29,7 +35,7 @@ The server/.env file should contain:
     REDIS_SNAPSHOT_INTERVAL=6000
     MONGO_SAVE_INTERVAL=3000
 
-Note: cpp-engine is already compiled, no build needed.
+Note: the compiled engine is not part of the repository, see STEP 1.
 
 
 STEP 3 - Start the Server
@@ -46,13 +52,19 @@ Expected output:
 
 STEP 4 - Install the VS Code Extension
 ----------------------------------------
+Build the .vsix file first (it is not part of the repository):
+    cd sync-project/extension
+    npm install
+    npm run build
+    npx @vscode/vsce package --allow-missing-repository --skip-license
+
 Option A (terminal):
-    code --install-extension sync-project/sync-extension-0.0.1.vsix
+    code --install-extension sync-project/extension/sync-extension-0.0.1.vsix
 
 Option B (manual):
     1. Open VS Code
     2. Ctrl+Shift+P -> "Extensions: Install from VSIX..."
-    3. Select the .vsix file from the main directory (given you in the main directory)
+    3. Select the .vsix file from the extension directory
 
 
 STEP 5 - Reload VS Code
@@ -107,10 +119,11 @@ each one just needs to join with the same session key.
 
 IMPORTANT
 ----------
-Do NOT use VS Code auto-complete or snippet expansion while testing.
+Server and extension have to be the same version. After an update, rebuild the
+engine, restart the server and reinstall the extension in every VS Code.
 
-For example: typing "wh" and pressing Enter to expand it into "while"
-is not handled. Type your code manually and in full.
+Joining a session deletes files in the opened folder that are not part of the
+session. Join from an empty folder.
 
 
 Thank you!

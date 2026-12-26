@@ -10,6 +10,7 @@ import { getUserFromWs } from "./session/sessionManager"
 import { connectMongo } from "./db/mongo"
 // import { connectRedis } from "./db/redis"
 import { handleWsSyncRequest } from "./handlers/syncHandler"
+import { flushAll } from "./timers/dirtyTracker"
 
 const PORT = process.env.PORT || 8080;
 const app = express();
@@ -38,32 +39,26 @@ server.on("upgrade", (req, socket, head) => {
   }
 })
 
-liveWss.on("connection", async (ws: WebSocket, req: http.IncomingMessage) => {
-  try {
-    await onConnection(ws, req);
-    if(ws.readyState == WebSocket.CLOSING || ws.readyState == WebSocket.CLOSED) {
-      return;
-    }
-    ws.on("message", async(data: any) => {
-      const connectedUser = getUserFromWs(ws);
-      if(connectedUser) {
-        await onLiveMessage(connectedUser, data); 
-      } else {
-        console.warn("[Server] Received message from an unregistered socket.");
-      }
+liveWss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
+  // Everything of one connection runs strictly one after the other. Otherwise an edit could
+  // overtake the FILE_OPEN before it, and messages sent during onConnection would get lost.
+  let queue: Promise<void> = onConnection(ws, req);
+  const enqueue = (task: () => Promise<void>) => {
+    queue = queue.then(task).catch((err: any) => {
+      console.error("[Server] Error while handling connection:", err);
     });
-    
-    ws.on("close", async() => {
-      await onDisconnect(ws);
-    });
+  };
 
-    ws.on("error", async() => {
-      await onDisconnect(ws);
-    });
-  } catch (err: any) {
-    console.error("[Server] Critical error during connection:", err);
-    ws.close(1011, "Internal Server Error");
-  }
+  ws.on("message", (data: any) => enqueue(async () => {
+    const connectedUser = getUserFromWs(ws);
+    if(connectedUser) {
+      await onLiveMessage(connectedUser, data);
+    } else {
+      console.warn("[Server] Received message from an unregistered socket.");
+    }
+  }));
+  ws.on("close", () => enqueue(() => onDisconnect(ws)));
+  ws.on("error", (err) => console.warn("[Server] Socket error:", err.message)); // "close" follows
 });
 
 syncWss.on("connection", (ws: WebSocket) => {
@@ -97,6 +92,7 @@ async function bootstrap(): Promise<void>  {
     liveWss.close();
     syncWss.close();
     server.close();
+    await flushAll();
     process.exit(0);
   }
   process.on("SIGTERM", () => shutdown("SIGTERM"));

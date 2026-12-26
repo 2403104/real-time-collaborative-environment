@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import WebSocket from "ws";
 import config from "../config";
 import { getSession } from "../utils/session";
+import { pauseEditSync, stopEditSync } from "../handlers/editHandler";
 import { routeMessage } from "./eventEmitter";
 import { notifyConnecting, notifyReconnectFailed, notifyConnected, showMessage } from "../ui/notifications";
 
@@ -52,9 +53,11 @@ function _createConnection(url: string, action: string): void {
     ws = null;
   }
   
-  ws = new WebSocket(url);
+  pauseEditSync();
+  const socket = new WebSocket(url);
+  ws = socket;
   
-  ws.on("open", () => {
+  socket.on("open", () => {
     reconnectAttempts = 0;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -63,7 +66,8 @@ function _createConnection(url: string, action: string): void {
     notifyConnected(action);
   });
   
-  ws.on("message",async (data) => {
+  socket.on("message",async (data) => {
+    if (socket !== ws) return; // replaced by a newer connection
     console.log(`[Extension Debug ] ${data}`)
     try {
       const message = JSON.parse(data.toString());
@@ -78,15 +82,17 @@ function _createConnection(url: string, action: string): void {
     }
   });
   
-  ws.on("close", (code: number) => {
+  socket.on("close", (code: number) => {
     console.warn(`[Sync] Connection closed. Code: ${code}`);
+    if (socket !== ws) return;
     ws = null;
+    pauseEditSync();
     if (code !== 1000) {
       _scheduleReconnect();
     }
   });
   
-  ws.on("error", (err: Error) => {
+  socket.on("error", (err: Error) => {
     console.error("[Sync] WebSocket error:", err.message);
   });
 }
@@ -125,6 +131,7 @@ export function disconnect(): void {
     ws.close(1000);
     ws = null;
   }
+  stopEditSync();
   showMessage("Sync: Disconnected from server.");
 }
 

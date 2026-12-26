@@ -11,6 +11,7 @@ exports.isConnected = isConnected;
 const ws_1 = __importDefault(require("ws"));
 const config_1 = __importDefault(require("../config"));
 const session_1 = require("../utils/session");
+const editHandler_1 = require("../handlers/editHandler");
 const eventEmitter_1 = require("./eventEmitter");
 const notifications_1 = require("../ui/notifications");
 let ws = null;
@@ -43,8 +44,10 @@ function _createConnection(url, action) {
         ws.close(1000);
         ws = null;
     }
-    ws = new ws_1.default(url);
-    ws.on("open", () => {
+    (0, editHandler_1.pauseEditSync)();
+    const socket = new ws_1.default(url);
+    ws = socket;
+    socket.on("open", () => {
         reconnectAttempts = 0;
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
@@ -52,7 +55,9 @@ function _createConnection(url, action) {
         }
         (0, notifications_1.notifyConnected)(action);
     });
-    ws.on("message", async (data) => {
+    socket.on("message", async (data) => {
+        if (socket !== ws)
+            return; // replaced by a newer connection
         console.log(`[Extension Debug ] ${data}`);
         try {
             const message = JSON.parse(data.toString());
@@ -68,14 +73,17 @@ function _createConnection(url, action) {
             console.error("[Sync] Failed to parse message:", data.toString());
         }
     });
-    ws.on("close", (code) => {
+    socket.on("close", (code) => {
         console.warn(`[Sync] Connection closed. Code: ${code}`);
+        if (socket !== ws)
+            return;
         ws = null;
+        (0, editHandler_1.pauseEditSync)();
         if (code !== 1000) {
             _scheduleReconnect();
         }
     });
-    ws.on("error", (err) => {
+    socket.on("error", (err) => {
         console.error("[Sync] WebSocket error:", err.message);
     });
 }
@@ -110,6 +118,7 @@ function disconnect() {
         ws.close(1000);
         ws = null;
     }
+    (0, editHandler_1.stopEditSync)();
     (0, notifications_1.showMessage)("Sync: Disconnected from server.");
 }
 function isConnected() {

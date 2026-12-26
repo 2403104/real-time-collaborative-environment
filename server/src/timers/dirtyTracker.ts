@@ -1,14 +1,17 @@
 import { saveFileContent } from "../db/operation";
 import engine from "../engine";
+import { dropRevisions } from "../ot/revisions";
+import { getFileViewers } from "../session/sessionManager";
 
 interface DirtyEntry {
   sessionKey: string,
   fileId: string, 
   isDirty: boolean,
-  timer: NodeJS.Timeout | null
+  timer: NodeJS.Timeout | null,
+  saving: Promise<void>  // saves of one file run one after the other
 };
 
-const DEBOUNCE_TIME = 3000; //3 MS after last edit
+const DEBOUNCE_TIME = 3000; // ms after last edit
 
 const dirtyMap = new Map<string, DirtyEntry>();
 
@@ -24,83 +27,74 @@ export function registerFileInDirtyTracker(sessionKey: string, fileId: string)  
     sessionKey,
     fileId,
     isDirty: false,
-    timer: null  
+    timer: null,
+    saving: Promise.resolve()
   })
   console.log(`[DirtyTracker] Registered file [${key}]`);  
 }
 
-// Called when file is closed and no viewers remain
-export async function unregisterFileInDirtyTracker(sessionKey: string, fileId: string) : Promise<void> {
-  const key = makeKey(sessionKey, fileId);
-  const entry = dirtyMap.get(key);
-  if(!entry) return;
-  await flushIfDirty(sessionKey, fileId);
-  dirtyMap.delete(key);
-  console.log(`[DirtyTracker] Unregistered file [${key}]`);
-}
-
-// Called after every TEXT_EDIT.
+// Called after every edit.
 export function markDirty (sessionKey: string, fileId: string) : void {
-  const key = makeKey(sessionKey, fileId);
-  const entry = dirtyMap.get(key);
+  const entry = dirtyMap.get(makeKey(sessionKey, fileId));
   if(!entry) return;
   entry.isDirty = true;
-  if(entry.timer) {
-    clearTimeout(entry.timer);
-    entry.timer = null;  
-  }
-  entry.timer = setTimeout(async () =>{
-    await _flushToDB(sessionKey, fileId);
+  scheduleFlush(entry);
+}
+
+function scheduleFlush(entry: DirtyEntry): void {
+  if(entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(async () => {
+    entry.timer = null;
+    await flush(entry);
+    // Only the case if the file could not be saved when its last viewer left.
+    if(getFileViewers(entry.sessionKey, entry.fileId).length === 0) {
+      await releaseFileIfUnused(entry.sessionKey, entry.fileId);
+    }
   }, DEBOUNCE_TIME);
 }
 
-// called when file is closed or session ends
-export async function flushIfDirty(sessionKey: string, fileId: string) : Promise<void> {
-  const key = makeKey(sessionKey, fileId);
-  const entry = dirtyMap.get(key);
-  if(!entry) return;
+/** Saves the file if it has unsaved edits. Resolves once no save of this file is running anymore. */
+function flush(entry: DirtyEntry) : Promise<void> {
+  entry.saving = entry.saving.then(() => save(entry));
+  return entry.saving;
+}
+
+async function save(entry: DirtyEntry) : Promise<void> {
+  if(!entry.isDirty) return;
   if(entry.timer) {
     clearTimeout(entry.timer);
-    entry.timer = null;  
-  }
-  if(!entry.isDirty) return;
-  dirtyMap.delete(key);
-  await _flushToDB(sessionKey, fileId);
-  console.log(`[DirtyTracker] Flushed file [${key}]`);
-}
-
-export async function flushAllInSession(sessionKey: string) : Promise<void> {
-  const promises : Promise<void>[] =  [];
-  dirtyMap.forEach((entry, key) => {
-
-  });
-}
-
-export async function unregisterSession(sessionKey: string) :  Promise<void> {
-
-}
-
-async function _flushToDB(sessionKey: string, fileId: string) : Promise<void> {
-  const key = makeKey(sessionKey, fileId);
-  const entry = dirtyMap.get(key);
-  if(!entry) return;
-  try {
-    const content = engine.getBuffer(entry.sessionKey, entry.fileId);
-    await saveFileContent(entry.fileId, content);
-
-    entry.isDirty = false;
     entry.timer = null;
-    // dirtyMap.delete(key);
-
+  }
+  // Cleared before the save, so that edits arriving while it runs mark the file dirty again.
+  entry.isDirty = false;
+  const key = makeKey(entry.sessionKey, entry.fileId);
+  try {
+    await saveFileContent(entry.fileId, engine.getBuffer(entry.sessionKey, entry.fileId));
     console.log(`[DirtyTracker] Flushed file [${key}]`);
   } catch (err: any) {
+    // Stays dirty and is tried again.
     console.error(`[DirtyTracker] Failed to flush file [${key}]:`, err.message);
-  }  
+    entry.isDirty = true;
+    if(!entry.timer) scheduleFlush(entry);
+  }
 }
 
-export function isDirty(
-  sessionKey: string,
-  fileId:     string
-): boolean {
-  return dirtyMap.get(makeKey(sessionKey, fileId))?.isDirty ?? false;
+/** Saves and closes a file in the engine once nobody has it open anymore. */
+export async function releaseFileIfUnused(sessionKey: string, fileId: string) : Promise<void> {
+  const key = makeKey(sessionKey, fileId);
+  const entry = dirtyMap.get(key);
+  if(!entry || getFileViewers(sessionKey, fileId).length > 0) return;
+  await flush(entry);
+  // While saving, somebody may have opened the file again.
+  if(entry.isDirty || dirtyMap.get(key) !== entry || getFileViewers(sessionKey, fileId).length > 0) return;
+  if(entry.timer) clearTimeout(entry.timer);
+  dirtyMap.delete(key);
+  dropRevisions(sessionKey, fileId);
+  engine.closeFile(sessionKey, fileId);
+  console.log(`[DirtyTracker] Unregistered file [${key}]`);
+}
+
+/** Saves everything, used on shutdown. */
+export async function flushAll() : Promise<void> {
+  await Promise.all(Array.from(dirtyMap.values(), flush));
 }
