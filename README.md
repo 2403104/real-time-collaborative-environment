@@ -5,10 +5,11 @@
 <h1 align="center">SyncStream Collab</h1>
 
 <p align="center">
-  Edit the same project together in VS Code, in real time, on a server you run yourself.
+  Edit the same project together in VS Code, in real time.
 </p>
 
 <p align="center">
+  <a href="https://marketplace.visualstudio.com/items?itemName=Xarx.syncstream-collab"><b>Install</b></a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="DEPLOYMENT.md">Deployment</a> ·
   <a href="#security-and-privacy">Security</a> ·
@@ -31,15 +32,33 @@ One person starts a session and shares its key. Everybody who joins gets the who
 
 ## Quick start
 
-To try it on one computer you need the server and the extension. [SETUP.md](SETUP.md) shows how to install both.
+Install [SyncStream Collab](https://marketplace.visualstudio.com/items?itemName=Xarx.syncstream-collab) from the VS Code Marketplace, or press `Ctrl+P` in VS Code and enter:
 
-1. Open a project folder in VS Code, press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) and run **Sync: New Session**. Copy the session key.
-2. Open an **empty** folder in another window, run **Sync: Join Existing Session** and paste the key.
-3. Open the same file in both windows and type.
+```
+ext install Xarx.syncstream-collab
+```
 
-To use it with people anywhere, put the server on the internet. [DEPLOYMENT.md](DEPLOYMENT.md) describes two ways: a virtual server with Docker, or a hosting service.
+**Start a session**
+
+1. Open your project folder and click **Collaborate** in the status bar.
+2. Choose **New Session** and copy the session key.
+3. Send the key to the people you want to work with.
+
+**Join a session**
+
+1. Open an **empty** folder and click **Collaborate**.
+2. Choose **Join Existing Session** and paste the key.
+
+The extension connects to a public server, so there is nothing to set up. If nobody has used it for a while, the first connection can take about a minute.
 
 [extension/README.md](extension/README.md) lists all commands and settings.
+
+### Use your own server
+
+- [SETUP.md](SETUP.md): run it on your computer
+- [DEPLOYMENT.md](DEPLOYMENT.md): run it on the internet, with Docker or a hosting service
+
+Then enter its address in the setting `sync.serverUrl`.
 
 ## Security and privacy
 
@@ -87,19 +106,3 @@ A large transfer therefore does not hold up typing. The two can overtake each ot
 **Changes on disk.** The extension compares the folder with how it looked before, and the server merges a changed file with what others have typed. [README-CLI.md](README-CLI.md) has the details.
 
 **Saving.** The server saves a file to the database 3 seconds after the last edit, and at least every 5 seconds while people keep typing. It also saves everything when it is stopped.
-
-## Development
-
-[SETUP.md](SETUP.md) explains how to build everything. To run the tests:
-
-```bash
-cd server
-npm test
-```
-
-They compare the C++ engine with plain strings, and simulate people who type at the same time, lose the connection and undo, using the real code of the server and the extension.
-
-- `SEEDS=5000 npm test` runs more random cases (default 300).
-- `TEST_MONGO_URI=mongodb://localhost:27017/synctest npm test` also starts the server and tests it over WebSockets. Use a separate database.
-
-`textOperation.ts` and the rules for paths exist in both the server and the extension and have to stay the same. A test checks this. When messages between the two change, increase `PROTOCOL_VERSION` in both.
